@@ -683,6 +683,98 @@ collect_listeners() {
     fi
 }
 
+allocate_project_network() {
+    local network=${project}_default subnet
+    local -a networks
+    docker network ls --quiet > "$stage/network-ids"
+    mapfile -t networks < "$stage/network-ids"
+    # A network may disappear between listing and inspecting it.
+    docker network inspect --format '{{range .IPAM.Config}}{{println .Subnet}}{{end}}' \
+        "${networks[@]}" > "$stage/network-subnets" 2>/dev/null || true
+
+    : > "$stage/host-routes"
+    if command -v ip >/dev/null; then
+        ip -4 route show table all > "$stage/host-routes" 2>/dev/null || true
+    elif command -v netstat >/dev/null; then
+        netstat -rn -f inet > "$stage/host-routes" 2>/dev/null || true
+    fi
+
+    docker run --rm -i --network none \
+        --mount "type=bind,source=$root/$stage,target=/out,readonly" python:3.12-slim \
+        python - > "$stage/subnet-candidates" <<'PYTHON'
+from ipaddress import IPv4Network
+from itertools import islice
+from pathlib import Path
+
+occupied = []
+for filename in ("network-subnets", "host-routes"):
+    for line in (Path("/out") / filename).read_text().splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        address, slash, prefix = fields[0].partition("/")
+        if slash and address.count(".") < 3:
+            address += ".0" * (3 - address.count("."))
+        try:
+            network = IPv4Network(address + slash + prefix, strict=False)
+        except ValueError:
+            continue
+        if network.prefixlen:
+            occupied.append(network)
+
+
+def candidates():
+    size = 32
+    for private in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"):
+        pool = IPv4Network(private)
+        start = int(pool.broadcast_address) - size + 1
+        while start >= int(pool.network_address):
+            candidate = IPv4Network((start, 27))
+            overlap = next((network for network in occupied if candidate.overlaps(network)), None)
+            if overlap:
+                start = (int(overlap.network_address) // size - 1) * size
+            else:
+                yield candidate
+                start -= size
+
+
+for subnet in islice(candidates(), 16):
+    print(subnet)
+PYTHON
+
+    while IFS= read -r subnet; do
+        if docker network create --driver bridge --subnet "$subnet" \
+            --label "com.docker.compose.project=$project" --label com.docker.compose.network=default \
+            "$network" > "$stage/network-create.log" 2>&1; then
+            printf 'Using private subnet %s for %s.\n' "$subnet" "$network"
+            return
+        fi
+        # Docker also checks for overlaps that appear after the earlier inspection.
+        if ! grep -iq 'overlap' "$stage/network-create.log"; then
+            cat "$stage/network-create.log" >&2
+            return 1
+        fi
+    done < "$stage/subnet-candidates"
+    fail "Could not allocate a free private subnet for $network."
+}
+
+prepare_stack() {
+    local result
+    if "${compose[@]}" run --rm --no-deps -T init prepare </dev/null 2>&1 |
+        tee "$stage/prepare.log"; then
+        return
+    else
+        result=$?
+    fi
+    if ! grep -Eq 'all predefined address pools have been fully subnetted|address pool among the defaults' \
+        "$stage/prepare.log"; then
+        return "$result"
+    fi
+
+    allocate_project_network
+    "${compose[@]}" run --rm --no-deps -T init prepare </dev/null
+}
+
 render_configuration() {
     collect_listeners
     docker run --rm --user "$(id -u):$(id -g)" --mount "$project_mount" \
@@ -1709,7 +1801,7 @@ apply_configuration
 
 printf 'Building the development image and preparing %s…\n' "$database"
 "${compose[@]}" build app </dev/null
-"${compose[@]}" run --rm --no-deps -T init prepare </dev/null
+prepare_stack
 
 if [[ $needs_key == yes && ! -s $key_file ]]; then
     key=$("${compose[@]}" run --rm --no-deps -T init key </dev/null)
