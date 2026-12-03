@@ -1,9 +1,9 @@
 # Laravel Docker Installer
 
-Paste this line into Bash to bind `laracker`. To keep it, add the line to `~/.bashrc` or your Bash login profile.
+Paste this one-time setup into Bash to load `laracker` and `laravel`. Add it to your Bash startup file to load both in new terminals.
 
 ```bash
-laracker() (set -o pipefail; curl -fsSL https://raw.githubusercontent.com/zpm-packages/laravel-docker-installer/main/laravel-docker-installer.sh | bash -s -- "$@")
+laracker_setup=$(set -o pipefail; curl -fsSL https://raw.githubusercontent.com/zpm-packages/laravel-docker-installer/main/laravel-docker-installer.sh | bash -s -- --shell) && eval "$laracker_setup" && unset laracker_setup
 ```
 
 ## Create and start an app
@@ -40,13 +40,7 @@ Ports are picked and remembered per app. The script prints the URLs, a log comma
 
 ## Run commands and stop
 
-After setup, load the generated Bash function from the app root. It uses the Docker stack for the project you are in, including when you run it from a subdirectory.
-
-```bash
-source .laravel-rust-docker/laravel.bash
-```
-
-Run migrations when you're ready to set up the database.
+From the app root or any subdirectory, `laravel` uses that project's Docker stack. Run migrations when you're ready to set up the database.
 
 ```bash
 laravel migrate

@@ -11,8 +11,9 @@ usage() {
     cat <<'HELP'
 Usage: laravel-docker-installer [--rust | --go] [options] [app-name]
        laravel-docker-installer --existing [options]
+       laravel-docker-installer --shell
 
-The README shows how to bind the short command laracker.
+--shell prints the Bash functions for laracker and laravel.
 
 Creates a Laravel app and starts its Docker stack. The default app name is my-app.
 --rust or --go selects the framework. New apps default to Rust.
@@ -46,6 +47,52 @@ Generated files live in .laravel-rust-docker/. Run again after configuration cha
 HELP
 }
 
+shell_bindings() {
+    cat <<'BASH'
+laracker() (
+    set -o pipefail
+    curl -fsSL https://raw.githubusercontent.com/zpm-packages/laravel-docker-installer/main/laravel-docker-installer.sh |
+        bash -s -- "$@"
+)
+BASH
+    laravel_binding
+}
+
+laravel_binding() {
+    cat <<'LARAVEL'
+laravel() (
+    local project_dir managed
+    local -a tty=()
+    project_dir=$(pwd -P) || return
+    managed=.laravel-rust-docker
+
+    while [[ ! -f $project_dir/$managed/compose.yaml ]]; do
+        if [[ $project_dir == / ]]; then
+            if type -P laravel >/dev/null; then
+                command laravel "$@"
+                return
+            fi
+            printf '%s\n' 'Run laravel from an application set up with laracker.' >&2
+            return 1
+        fi
+        project_dir=${project_dir%/*}
+        project_dir=${project_dir:-/}
+    done
+
+    if [[ ! -f $project_dir/$managed/laravel.bash ]]; then
+        printf '%s\n' 'Run laracker --existing from the application root to enable this binding.' >&2
+        return 1
+    fi
+    if [[ ! -t 0 || ! -t 1 ]]; then tty=(-T); fi
+
+    # Use the project name in the generated Compose file.
+    unset COMPOSE_PROJECT_NAME
+    docker compose --env-file /dev/null -f "$project_dir/$managed/compose.yaml" \
+        exec "${tty[@]}" app bash "$managed/dev.sh" laravel "$@"
+)
+LARAVEL
+}
+
 main() {
     local name=my-app name_set=no frontend=react existing=no mailpit_request=auto framework= detected
     local https=yes https_requested=no http_requested=no
@@ -53,6 +100,11 @@ main() {
     for argument in "$@"; do
         case "$argument" in
             -h|--help) usage; return ;;
+            --shell)
+                [[ $# -eq 1 ]] || fail '--shell does not accept other arguments.'
+                shell_bindings
+                return
+                ;;
             --existing) existing=yes ;;
             --rust|--go)
                 if [[ -n $framework && $framework != "${argument#--}" ]]; then
@@ -1315,38 +1367,17 @@ case "$1" in
     reverb) exec python3 "$directory/dev.py" watch reverb:start ;;
 esac
 DEV
-cat > "$stage/laravel.bash" <<'LARAVEL'
-laravel() (
-    local project_dir managed
-    local -a tty=()
-    project_dir=$(pwd -P) || return
-    managed=.laravel-rust-docker
-
-    while [[ ! -f $project_dir/$managed/compose.yaml ]]; do
-        if [[ $project_dir == / ]]; then
-            if type -P laravel >/dev/null; then
-                command laravel "$@"
-                return
-            fi
-            printf '%s\n' 'Run laravel from an application set up with laracker.' >&2
-            return 1
-        fi
-        project_dir=${project_dir%/*}
-        project_dir=${project_dir:-/}
-    done
-
-    if [[ ! -f $project_dir/$managed/laravel.bash ]]; then
-        printf '%s\n' 'Run laracker --existing from the application root to enable this binding.' >&2
-        return 1
-    fi
-    if [[ ! -t 0 || ! -t 1 ]]; then tty=(-T); fi
-
-    # Use the project name in the generated Compose file.
-    unset COMPOSE_PROJECT_NAME
-    docker compose --env-file /dev/null -f "$project_dir/$managed/compose.yaml" \
-        exec "${tty[@]}" app bash "$managed/dev.sh" laravel "$@"
-)
+{
+    printf '#!/usr/bin/env bash\n'
+    laravel_binding
+    cat <<'LARAVEL'
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." || exit
+    laravel "$@"
+fi
 LARAVEL
+} > "$stage/laravel.bash"
+chmod +x "$stage/laravel.bash"
 cat > "$stage/dev.py" <<'DEV'
 import hashlib
 import json
@@ -1655,7 +1686,7 @@ if [[ $https == yes ]]; then
     printf 'Import this local root certificate into that machine’s trust store\n%s/%s\n' "$root" "$ca_file"
 fi
 if [[ $mailpit == yes ]]; then printf 'Mailpit  http://localhost:%s\n' "$mail_port"; fi
-printf 'Enable the Laravel command with %q %q\n' source "$root/$managed/laravel.bash"
+printf 'Project Laravel CLI  %q\n' "$root/$managed/laravel.bash"
 printf 'Follow logs with:'
 printf ' %q' "${compose[@]}" logs -f
 printf '\n'
