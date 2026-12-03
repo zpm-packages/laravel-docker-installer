@@ -1,81 +1,53 @@
-# Laravel Rust Docker
+# Laravel Docker
 
-Create a Laravel Rust app and start its Docker development stack with one command. Run this from the directory where you want the new app.
+Paste this one-line function into Bash. To keep the command across sessions, add it to `~/.bashrc` or your Bash login profile.
 
 ```bash
-(set -o pipefail; curl -fsSL https://raw.githubusercontent.com/zpm-packages/laravel-rust-dev-tools/main/laravel-rust-docker.sh | bash -s -- --vue --mailpit "My App")
+laravel-docker() (set -o pipefail; curl -fsSL https://raw.githubusercontent.com/zpm-packages/laravel-rust-dev-tools/main/laravel-docker.sh | bash -s -- "$@")
 ```
 
-## Short command
+## Create and start an app
 
-Copy this Bash function into your terminal. To keep it, add the same line to `~/.bashrc` or `~/.bash_profile` for Bash login shells.
+Run from the directory where you want the new app.
 
 ```bash
-laravel-rust-docker() (set -o pipefail; curl -fsSL https://raw.githubusercontent.com/zpm-packages/laravel-rust-dev-tools/main/laravel-rust-docker.sh | bash -s -- "$@")
+laravel-docker --rust --vue --mailpit "My Rust Vue App"
 ```
 
 ```bash
-laravel-rust-docker --vue --mailpit "My App"
+laravel-docker --go --svelte --mailpit "My Go Svelte App"
 ```
 
-For an existing app, run from the directory that contains its `Cargo.toml`.
+Start or update an existing Rust or Go app from its project root.
 
 ```bash
-laravel-rust-docker --existing
+laravel-docker --existing
 ```
 
 ## Options
 
-| Option | Description |
+| Option | What it does |
 | --- | --- |
-| `[app-name]` | Create and start a new app in that directory. Defaults to `my-app`. |
-| `--existing` | Start or update the application in the current directory. |
-| `--vue` | Create a Vue 3 app with Inertia. |
-| `--svelte` | Create a Svelte 5 app with Inertia. |
-| `--https` | Serve the app at `https://app-name.test`. Enabled by default. |
-| `--http` | Serve the app over HTTP on localhost. |
-| `--hostname=my-app.test` | Set a custom HTTPS hostname. |
-| `--wildcard-domains=app,dev,www` | Add the listed HTTPS subdomains. |
-| `--wildcard-domains='*'` | Add HTTPS for any single-level subdomain. Keep the quotes. |
-| `--mailpit` | Start Mailpit for a compatible SMTP mailer. Stock apps continue logging mail until an SMTP transport is configured. |
-| `-h`, `--help` | Show usage. |
+| `--rust` or `--go` | Select the framework. New apps default to Rust. |
+| `--vue` or `--svelte` | Choose the Inertia frontend when creating an app. React is the default. |
+| `--https` or `--http` | Use HTTPS on a `.test` domain (default) or HTTP on localhost. |
+| `--hostname=custom-app-domain.test` | Set the HTTPS hostname. |
+| `--wildcard-domains=app,dev,www` or `--wildcard-domains='*'` | Add named or all single-level HTTPS subdomains. |
+| `--mailpit` | Use Mailpit when the app registers a compatible SMTP transport. Stock apps log their mail. |
+| `--help` | Show all flags and environment overrides, including port overrides. |
 
-React is the default. Choose at most one frontend flag when creating an app. The command prints the app URL, available ports, and log command. For HTTPS, add the printed hosts entry and trust the local CA certificate on the machine running your browser. Wildcards need local DNS or individual hosts entries.
+Ports are picked and remembered per app. The script prints the URLs, a log command, and the hosts entry and local CA for HTTPS. Add the hosts entry and trust the CA on the computer running your browser. Wildcards need local DNS or individual hosts entries.
 
-## Environment overrides
+## Run commands and stop
 
-Ports are chosen and remembered per app. To require a specific port for one run, prefix the short command:
+The script downloads the latest official release for new apps and reads the project's Rust or Go toolchain and Node requirements for the containers. The database, queue worker, and Vite run in Docker. Migrations are manual. For example, run this from the app root when you want to apply them.
 
 ```bash
-LARAVEL_DOCKER_HTTPS_PORT=8443 laravel-rust-docker --existing
+docker compose --env-file /dev/null -f .laravel-rust-docker/compose.yaml exec app bash .laravel-rust-docker/dev.sh command migrate
 ```
 
-| Variable | Description |
-| --- | --- |
-| `LARAVEL_DOCKER_HTTPS_PORT` | HTTPS port. Prefers `443`, then starts looking at `8443`. |
-| `LARAVEL_DOCKER_APP_PORT` | App HTTP port. Prefers `8000`. |
-| `LARAVEL_DOCKER_VITE_PORT` | Vite HTTP port. Prefers `5173`. |
-| `LARAVEL_DOCKER_REVERB_PORT` | Reverb HTTP port. Prefers `8080`. |
-| `LARAVEL_DOCKER_MAILPIT_PORT` | Mailpit web port. Prefers `8025`. |
-| `LARAVEL_DOCKER_DOMAIN` | Default HTTPS hostname, overridable with `--hostname`. |
-| `LARAVEL_DOCKER_NODE` | Numeric Node Docker tag override, such as `24` or `24.11.1`. |
-| `LARAVEL_DOCKER_HEALTH_PATH` | Override the app health route. |
-| `LARAVEL_DOCKER_WAIT` | Compose health timeout in seconds. Default `120`. |
+To stop the stack, replace `logs -f` in the printed Compose command with `stop`. The app key and database data persist across stops and reruns.
 
-To save a variable for your user, add its `export` line to your Bash startup file. An administrator can set exports for Linux login shells in `/etc/profile.d/laravel-rust-tools.sh`. Leave port overrides unset for automatic assignment.
-
-## Database and stopping
-
-New apps use cookie sessions in their local `.env` so the welcome page works before database setup. Run migrations yourself from the app directory when you need database-backed features.
-
-```bash
-docker compose --env-file /dev/null -f .laravel-rust-docker/compose.yaml run --rm --no-deps -T --entrypoint bash init -c 'cargo run --locked -- migrate'
-```
-
-To stop the stack and keep its data, replace `logs -f` in the printed log command with `stop`.
-
-## Requirements
-
-Use Bash 4+, curl, tar, GNU coreutils, `flock`, and Docker Compose with `up --wait`. On macOS, use Docker Desktop and install Bash, coreutils, and `flock` with Homebrew. On Windows, run in WSL2 with Docker Desktop integration enabled.
+Requires Bash 4+, curl, tar, `flock`, and Docker Compose with `up --wait`. On macOS, use Docker Desktop and install Bash, GNU coreutils, and `flock` with Homebrew. On Windows, run from WSL2 with Docker Desktop integration.
 
 [MIT license](LICENSE)

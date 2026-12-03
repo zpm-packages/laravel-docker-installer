@@ -9,11 +9,12 @@ fail() {
 
 usage() {
     cat <<'HELP'
-Usage: laravel-rust-docker [options] [app-name]
-       laravel-rust-docker --existing [options]
+Usage: laravel-docker [--rust | --go] [options] [app-name]
+       laravel-docker --existing [options]
 
-Creates a Laravel Rust app and starts its Docker stack. The default app name is my-app.
-Run --existing from a Laravel Rust application root to start or update that app.
+Creates a Laravel app and starts its Docker stack. The default app name is my-app.
+--rust or --go selects the framework. New apps default to Rust.
+--existing starts or updates the application in the current directory and detects its framework.
 
 --vue or --svelte selects the frontend. React is the default.
 --https enables local HTTPS (default).
@@ -44,13 +45,19 @@ HELP
 }
 
 main() {
-    local name=my-app name_set=no frontend=react existing=no mailpit=auto
+    local name=my-app name_set=no frontend=react existing=no mailpit=auto framework= detected
     local https=yes https_requested=no http_requested=no
     local hostname=${LARAVEL_DOCKER_DOMAIN:-} wildcard_domains= argument
     for argument in "$@"; do
         case "$argument" in
             -h|--help) usage; return ;;
             --existing) existing=yes ;;
+            --rust|--go)
+                if [[ -n $framework && $framework != "${argument#--}" ]]; then
+                    fail 'Choose either --rust or --go.'
+                fi
+                framework=${argument#--}
+                ;;
             --vue|--svelte)
                 if [[ $frontend != react && $frontend != "${argument#--}" ]]; then
                     fail 'Choose either --vue or --svelte.'
@@ -88,12 +95,30 @@ main() {
         fail 'Run --existing in the application directory. Set the name and frontend when creating an app.'
     fi
 
-    check_docker
-    if [[ $existing == no ]]; then
-        create_project "$name" "$frontend"
+    if [[ $existing == yes ]]; then
+        detected=$(detect_framework .)
+        if [[ -n $framework && $framework != "$detected" ]]; then
+            fail "--$framework does not match this Laravel $detected application."
+        fi
+        framework=$detected
+        check_docker
+    else
+        framework=${framework:-rust}
+        check_docker
+        create_project "$name" "$frontend" "$framework"
         cd -- "$name"
     fi
     setup_docker
+}
+
+detect_framework() {
+    local directory=$1 rust=no go=no
+    if [[ -f $directory/Cargo.toml && -d $directory/src ]]; then rust=yes; fi
+    if [[ -f $directory/go.mod ]]; then go=yes; fi
+    if [[ ! -f $directory/package.json || $rust == "$go" ]]; then
+        fail 'Expected one Laravel application with package.json and either Cargo.toml plus src/ or go.mod.'
+    fi
+    if [[ $rust == yes ]]; then printf 'rust\n'; else printf 'go\n'; fi
 }
 
 check_docker() {
@@ -113,7 +138,8 @@ check_docker() {
 }
 
 create_project() (
-    local project=$1 frontend=$2 repo release_url tag move=mv
+    local project=$1 frontend=$2 framework=$3 repo release_url tag move=mv label
+    if [[ $framework == rust ]]; then label=Rust; else label=Go; fi
     if [[ -e $project || -L $project ]]; then
         fail "An entry named \"$project\" already exists in the current folder."
     fi
@@ -123,15 +149,15 @@ create_project() (
         move=gmv
     fi
 
-    repo=https://github.com/laravel/rust
+    repo=https://github.com/laravel/$framework
     release_url=$(curl -fsS -o /dev/null -w '%{redirect_url}' "$repo/releases/latest") ||
-        fail 'Could not resolve the latest Laravel Rust release.'
+        fail "Could not resolve the latest Laravel $label release."
     tag=${release_url##*/}
     if [[ $release_url != "$repo/releases/tag/$tag" || ! $tag =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
-        fail 'Could not resolve the latest Laravel Rust release.'
+        fail "Could not resolve the latest Laravel $label release."
     fi
 
-    stage=$(mktemp -d ./.laravel-rust-create.XXXXXXXX)
+    stage=$(mktemp -d ./.laravel-docker-create.XXXXXXXX)
     trap 'rm -rf -- "$stage"' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
@@ -140,8 +166,8 @@ create_project() (
     mkdir -- "$stage/app"
     tar -xzf "$stage/release.tar.gz" --strip-components=1 -C "$stage/app"
 
-    if [[ ! -f $stage/app/Cargo.toml || ! -f $stage/app/src/main.rs || ! -f $stage/app/.env.example ]]; then
-        fail "Laravel Rust $tag did not contain the expected application scaffold."
+    if [[ $(detect_framework "$stage/app") != "$framework" || ! -f $stage/app/.env.example ]]; then
+        fail "Laravel $label $tag did not contain the expected application scaffold."
     fi
     # Keep the welcome page usable before the database tables are created manually.
     (umask 077; awk '
@@ -150,7 +176,7 @@ create_project() (
         END { if (!found) print "SESSION_DRIVER=cookie" }
     ' "$stage/app/.env.example" > "$stage/app/.env")
     if [[ $frontend != react ]]; then
-        scaffold_frontend "$stage/app" "$frontend"
+        scaffold_frontend "$stage/app" "$frontend" "$label"
     fi
 
     # Publish the prepared scaffold in one move, even if another process creates the destination.
@@ -162,21 +188,61 @@ create_project() (
     fi
 
     if [[ $frontend == react ]]; then
-        printf 'Created %s from Laravel Rust %s.\n' "$project" "$tag"
+        printf 'Created %s from Laravel %s %s.\n' "$project" "$label" "$tag"
     else
-        printf 'Created %s from Laravel Rust %s with %s.\n' "$project" "$tag" "$frontend"
+        printf 'Created %s from Laravel %s %s with %s.\n' "$project" "$label" "$tag" "$frontend"
     fi
 )
 
+select_node_version() {
+    # Use npm's semver implementation so choosing a Node line follows package.json.
+    docker run --rm -i --mount "type=bind,source=$1,target=/project,readonly" -w /project node:22-bookworm-slim \
+        node - "${LARAVEL_DOCKER_NODE:-}" <<'NODE'
+const fs = require('node:fs');
+const path = require('node:path');
+const semver = require(path.resolve(path.dirname(process.execPath), '../lib/node_modules/npm/node_modules/semver'));
+const { engines = {} } = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+const pin = process.argv[2] || ['.node-version', '.nvmrc']
+    .filter(file => fs.existsSync(file))
+    .map(file => fs.readFileSync(file, 'utf8').trim())[0];
+const range = engines.node || '*';
+if (!semver.validRange(range)) throw Error('Invalid package.json engines.node range: ' + range);
+if (pin) {
+    const version = pin.replace(/^v/, '');
+    if (!/^\d+(?:\.\d+){0,2}$/.test(version) || !semver.intersects(range, version)) {
+        throw Error('Node pin ' + pin + ' does not match engines.node ' + range +
+            '. Set LARAVEL_DOCKER_NODE to a compatible numeric Docker tag.');
+    }
+    console.log(version);
+} else {
+    const exact = semver.valid(range.trim());
+    const majors = [22, 24, 26, 20, 25, 23, 21, 18];
+    const major = majors.find(version => semver.satisfies(version + '.999.999', range));
+    const minimum = semver.minVersion(range);
+    const minor = minimum ? minimum.major + '.' + minimum.minor : '';
+    if (exact && /^\d+\.\d+\.\d+$/.test(exact)) {
+        console.log(exact);
+    } else if (major) {
+        console.log(major);
+    } else if (minimum && minimum.major >= 18 && semver.satisfies(minor + '.999', range)) {
+        console.log(minor);
+    } else {
+        throw Error('Set LARAVEL_DOCKER_NODE to an exact release matching engines.node ' + range);
+    }
+}
+NODE
+}
+
 scaffold_frontend() {
-    local destination=$1 frontend=$2 physical adapter plugin_import plugin
+    local destination=$1 frontend=$2 label=$3 physical node_version adapter plugin_import plugin
     local -a runtime
     physical=$(cd "$destination" && pwd -P)
     [[ $physical != *','* && $physical != *$'\n'* ]] ||
         fail 'Use a parent directory without commas or newlines for Docker bind mounts.'
+    node_version=$(select_node_version "$physical") || fail 'Could not select the Node toolchain.'
     runtime=(docker run --rm -i --user "$(id -u):$(id -g)"
         --mount "type=bind,source=$physical,target=/app" -w /app
-        -e npm_config_cache=/tmp/npm-cache node:22-bookworm-slim node)
+        -e npm_config_cache=/tmp/npm-cache "node:$node_version-bookworm-slim" node)
 
     case "$frontend" in
         vue)
@@ -250,11 +316,11 @@ VITE
     printf 'Preparing the %s frontend and dependency lockfile…\n' "$frontend"
     (
         cd "$destination"
-        "${runtime[@]}" - "$frontend" "$adapter" <<'NODE'
+        "${runtime[@]}" - "$frontend" "$adapter" "$label" <<'NODE'
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 
-const [frontend, adapter] = process.argv.slice(2);
+const [frontend, adapter, backend] = process.argv.slice(2);
 const isVue = frontend === 'vue';
 const readJson = (path) => JSON.parse(fs.readFileSync(path, 'utf8'));
 const writeJson = (path, data) => fs.writeFileSync(path, JSON.stringify(data, null, 4) + '\n');
@@ -303,12 +369,13 @@ fs.writeFileSync('tsconfig.json', formattedTsconfig + '\n');
 
 const view = 'resources/views/app.html';
 const template = fs.readFileSync(view, 'utf8');
-if (!template.includes('resources/js/app.tsx') || !template.includes('~ ".tsx"')) {
+const pageSuffix = /("resources\/js\/pages\/[^\r\n]*")\.tsx"/;
+if (!template.includes('resources/js/app.tsx') || !pageSuffix.test(template)) {
     throw new Error('The released scaffold uses an unexpected Inertia asset template.');
 }
-fs.writeFileSync(view, template.replace(/^[ \t]*\{\{ vite_react_refresh\(\) \}\}\r?\n/m, '')
+fs.writeFileSync(view, template.replace(/^[ \t]*\{\{\s*(?:vite_react_refresh\(\)|viteReactRefresh)\s*\}\}\r?\n/m, '')
     .replace('resources/js/app.tsx', 'resources/js/app.ts')
-    .replace('~ ".tsx"', '~ ".' + frontend + '"'));
+    .replace(pageSuffix, '$1.' + frontend + '"'));
 
 for (const file of ['resources/js/app.tsx', 'resources/js/pages/Welcome.tsx', 'resources/js/pages/Error.tsx']) {
     fs.unlinkSync(file);
@@ -330,9 +397,9 @@ if (fs.existsSync(skill)) {
         '',
         '# Inertia frontend with ' + label,
         '',
-        'Match the Rust Inertia component names with pages in `resources/js/pages/` using the `.' + frontend + '` extension.',
+        'Match the Inertia component names with pages in `resources/js/pages/` using the `.' + frontend + '` extension.',
         'Use the Inertia adapter `' + adapter + '` for links, forms, and shared props.',
-        'Consult the installed Laravel Rust framework documentation for the server-side Inertia API.',
+        'Consult the Laravel ' + backend + ' framework documentation for the server-side Inertia API.',
         'Verify changes with `npm run types:check`, `npm run check`, and `npm run build`.',
         '',
     ].join('\n'));
@@ -471,9 +538,6 @@ SVELTE
 
 
 setup_docker() {
-[[ -f Cargo.toml && -d src && -f package.json ]] ||
-    fail 'Run from the Laravel Rust project root (Cargo.toml, src/, and package.json).'
-
 root=$(pwd -P)
 [[ $root != *','* && $root != *$'\n'* ]] ||
     fail 'Docker bind mounts require a project path without commas or newlines.'
@@ -492,47 +556,11 @@ port_overrides=("${LARAVEL_DOCKER_APP_PORT:-}" "${LARAVEL_DOCKER_VITE_PORT:-}"
 timeout=${LARAVEL_DOCKER_WAIT:-120}
 [[ $timeout =~ ^[1-9][0-9]{0,5}$ ]] || fail 'LARAVEL_DOCKER_WAIT must be a positive integer.'
 project_hash=$(printf '%s' "$root" | "${sha256[@]}")
-project=laravel-rust-${project_hash:0:12}
+project=laravel-$framework-${project_hash:0:12}
 project_mount="type=bind,source=$root,target=/project,readonly"
 
-# Use npm's semver implementation so choosing a Node line follows package.json.
 printf 'Checking the project toolchains and development settings…\n'
-node_version=$(docker run --rm -i --mount "$project_mount" -w /project node:22-bookworm-slim \
-    node - "${LARAVEL_DOCKER_NODE:-}" <<'NODE'
-const fs = require('node:fs');
-const path = require('node:path');
-const semver = require(path.resolve(path.dirname(process.execPath), '../lib/node_modules/npm/node_modules/semver'));
-const { engines = {} } = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-const pin = process.argv[2] || ['.node-version', '.nvmrc']
-    .filter(file => fs.existsSync(file))
-    .map(file => fs.readFileSync(file, 'utf8').trim())[0];
-const range = engines.node || '*';
-if (!semver.validRange(range)) throw Error('Invalid package.json engines.node range: ' + range);
-if (pin) {
-    const version = pin.replace(/^v/, '');
-    if (!/^\d+(?:\.\d+){0,2}$/.test(version) || !semver.intersects(range, version)) {
-        throw Error('Node pin ' + pin + ' does not match engines.node ' + range +
-            '. Set LARAVEL_DOCKER_NODE to a compatible numeric Docker tag.');
-    }
-    console.log(version);
-} else {
-    const exact = semver.valid(range.trim());
-    const majors = [22, 24, 26, 20, 25, 23, 21, 18];
-    const major = majors.find(version => semver.satisfies(version + '.999.999', range));
-    const minimum = semver.minVersion(range);
-    const minor = minimum ? minimum.major + '.' + minimum.minor : '';
-    if (exact && /^\d+\.\d+\.\d+$/.test(exact)) {
-        console.log(exact);
-    } else if (major) {
-        console.log(major);
-    } else if (minimum && minimum.major >= 18 && semver.satisfies(minor + '.999', range)) {
-        console.log(minor);
-    } else {
-        throw Error('Set LARAVEL_DOCKER_NODE to an exact release matching engines.node ' + range);
-    }
-}
-NODE
-) || fail 'Could not select the Node toolchain.'
+node_version=$(select_node_version "$root") || fail 'Could not select the Node toolchain.'
 
 collect_listeners() {
     local -a containers
@@ -558,7 +586,7 @@ render_configuration() {
     collect_listeners
     docker run --rm --user "$(id -u):$(id -g)" --mount "$project_mount" \
         --mount "type=bind,source=$root/$stage,target=/out" -w /project python:3.12-slim \
-        python /out/configure.py "$project" "$node_version" "$mailpit" "$(id -u)" "$(id -g)" \
+        python /out/configure.py "$framework" "$project" "$node_version" "$mailpit" "$(id -u)" "$(id -g)" \
         "${LARAVEL_DOCKER_HEALTH_PATH:-}" "$https" "${root##*/}" "$hostname" "$wildcard_domains" \
         "${port_overrides[@]}"
 }
@@ -567,24 +595,26 @@ render_configuration() {
 cat > "$stage/configure.py" <<'PYTHON'
 import hashlib
 import json
+import os
 import re
 import sys
 import tomllib
 from pathlib import Path
 from urllib.parse import quote, unquote
 
-project, node, mailpit_request, uid, gid, health_override, https, app_dir, domain, wildcard_domains, *overrides = sys.argv[1:]
+(framework, project, node, mailpit_request, uid, gid, health_override, https,
+ app_dir, domain, wildcard_domains, *overrides) = sys.argv[1:]
 https = https == "yes"
 out = Path("/out")
 namespace = ".laravel-rust-docker"
 
 
 def fail(message):
-    sys.exit(f"Laravel Rust Docker: {message}")
+    sys.exit(f"Laravel Docker: {message}")
 
 
 def note(message):
-    print(f"Laravel Rust Docker: {message}", file=sys.stderr)
+    print(f"Laravel Docker: {message}", file=sys.stderr)
 
 
 def read_toml(path):
@@ -634,82 +664,140 @@ def dotenv(path):
     return values
 
 
-try:
-    manifest = read_toml("Cargo.toml")
-except (OSError, ValueError) as error:
-    fail(f"Cannot read Cargo.toml ({error}).")
+def application_go_files():
+    for directory, folders, files in os.walk("."):
+        folders[:] = [name for name in folders if not name.startswith(".")
+                      and name not in {"node_modules", "public", "storage", "vendor"}]
+        for name in files:
+            if name.endswith(".go") and not name.endswith("_test.go"):
+                yield Path(directory) / name
 
-package = manifest.get("package")
-if not package:
-    fail("Cargo.toml must be the application package. Run in the package root.")
-rust = package.get("rust-version")
-if isinstance(rust, dict) and rust.get("workspace"):
-    rust = manifest.get("workspace", {}).get("package", {}).get("rust-version")
-if rust and (not isinstance(rust, str) or not re.fullmatch(r"1\.\d+(?:\.\d+)?", rust)):
-    fail("Set a concrete package.rust-version in Cargo.toml or in the local workspace manifest.")
-toolchains = [name for name in ("rust-toolchain.toml", "rust-toolchain") if Path(name).is_file()]
-if toolchains:
-    # rustup gives the legacy filename priority when both files exist.
-    name = toolchains[-1]
-    (out / "build" / "toolchain" / name).write_bytes(Path(name).read_bytes())
+
+if framework == "rust":
+    try:
+        manifest = read_toml("Cargo.toml")
+    except (OSError, ValueError) as error:
+        fail(f"Cannot read Cargo.toml ({error}).")
+
+    package = manifest.get("package")
+    if not package:
+        fail("Cargo.toml must be the application package. Run in the package root.")
+    rust = package.get("rust-version")
+    if isinstance(rust, dict) and rust.get("workspace"):
+        rust = manifest.get("workspace", {}).get("package", {}).get("rust-version")
+    if rust and (not isinstance(rust, str) or not re.fullmatch(r"1\.\d+(?:\.\d+)?", rust)):
+        fail("Set a concrete package.rust-version in Cargo.toml or in the local workspace manifest.")
+    toolchains = [name for name in ("rust-toolchain.toml", "rust-toolchain") if Path(name).is_file()]
+    if toolchains:
+        # rustup gives the legacy filename priority when both files exist.
+        name = toolchains[-1]
+        (out / "build" / "toolchain" / name).write_bytes(Path(name).read_bytes())
+    backend_image = "rust:" + (rust + "-" if rust else "") + "bookworm"
+else:
+    go_mod = Path("go.mod").read_text()
+    go = re.search(r"(?m)^go[ 	]+(1\.\d+(?:\.\d+)?)[ 	]*(?://.*)?$", go_mod)
+    toolchain = re.search(r"(?m)^toolchain[ 	]+(\S+)", go_mod)
+    if not go:
+        fail("go.mod must declare a supported Go version, such as go 1.27.")
+    version = go[1]
+    if toolchain and toolchain[1] != "default":
+        if not re.fullmatch(r"go1\.\d+\.\d+", toolchain[1]):
+            fail(f"go.mod declares unsupported Go toolchain {toolchain[1]}. Use a stable Go release.")
+        pinned = toolchain[1].removeprefix("go")
+        if tuple(map(int, pinned.split("."))) < tuple(map(int, version.split("."))):
+            fail(f"go.mod toolchain {toolchain[1]} is older than Go {version}.")
+        version = pinned
+    backend_image = f"golang:{version}-bookworm"
+
 env_path = Path(".env")
 example_path = Path(".env.example")
 if (env_path.exists() or env_path.is_symlink()) and not env_path.is_file():
     fail(".env must be a readable file inside the project bind mount.")
 if not env_path.is_file() and not example_path.is_file():
-    fail("Create .env or .env.example with the project's Laravel Rust settings.")
+    fail("Create .env or .env.example with the application's Laravel settings.")
 example = dotenv(example_path) if example_path.is_file() else {}
 env = dotenv(env_path) if env_path.is_file() else example
 
-config_root = Path("src/config")
-sections = {path: path.read_text(encoding="utf-8") for path in config_root.rglob("*.rs")}
-app_path = Path("src/app.rs")
-app_source = app_path.read_text(encoding="utf-8") if app_path.is_file() else ""
-section_types = {
-    "database": "Database", "cache": "Cache", "session": "Session",
-    "queue": "Queue", "redis": "Redis", "broadcasting": "Broadcasting",
-    "reverb": "Reverb", "mail": "Mail",
-}
-stock_db = re.compile(r'\s*let mut database = Database::from_env\(env\);\s*'
-                      r'database\s*\.add_connection\(\s*"postgres",\s*'
-                      r'ConnectionConfig::new\("postgres://postgres@127\.0\.0\.1/laravel"\),?\s*\)'
-                      r'\s*\.apply_env\(env\);\s*database\s*')
-for source_path, source in sections.items():
-    for section, section_type in section_types.items():
-        declaration = re.search(rf'\bfn\s+{section}\b[^{{]*\{{', source)
-        if source_path.stem != section and not declaration:
-            continue
-        if section == "mail":
-            if re.search(r'\b(?:mail|config\.mail)\.default\s*=', source):
-                fail(f"{source_path} hardcodes the mailer. Use Mail::from_env and MAIL_MAILER.")
-            if not re.search(r'\bMail::from_env\s*\(', source):
-                fail(f"Cannot establish the active mailer in {source_path}. Use Mail::from_env.")
-            continue
-        simple = re.search(rf'\bfn\s+{section}\b[^{{]*\{{\s*'
-                           rf'{section_type}::from_env\(env\)\s*\}}', source)
-        if simple:
-            continue
-        if section == "database" and declaration:
-            body = source[declaration.end():].split("}", 1)[0]
-            if stock_db.fullmatch(body):
+if framework == "rust":
+    config_root = Path("src/config")
+    sections = {path: path.read_text(encoding="utf-8") for path in config_root.rglob("*.rs")}
+    app_path = Path("src/app.rs")
+    app_source = app_path.read_text(encoding="utf-8") if app_path.is_file() else ""
+    section_types = {
+        "database": "Database", "cache": "Cache", "session": "Session",
+        "queue": "Queue", "redis": "Redis", "broadcasting": "Broadcasting",
+        "reverb": "Reverb", "mail": "Mail",
+    }
+    stock_db = re.compile(r'\s*let mut database = Database::from_env\(env\);\s*'
+                          r'database\s*\.add_connection\(\s*"postgres",\s*'
+                          r'ConnectionConfig::new\("postgres://postgres@127\.0\.0\.1/laravel"\),?\s*\)'
+                          r'\s*\.apply_env\(env\);\s*database\s*')
+    for source_path, source in sections.items():
+        for section, section_type in section_types.items():
+            declaration = re.search(rf'\bfn\s+{section}\b[^{{]*\{{', source)
+            if source_path.stem != section and not declaration:
                 continue
-        fail(f"Cannot infer the {section} settings in {source_path}. "
-             f"Use {section_type}::from_env or the stock database configuration.")
-for section in section_types:
-    if re.search(rf'\.\s*{section}\s*(?:=|\.\s*default\s*=)', app_source):
-        fail(f"src/app.rs overrides the {section} section. Use the matching environment settings.")
+            if section == "mail":
+                if re.search(r'\b(?:mail|config\.mail)\.default\s*=', source):
+                    fail(f"{source_path} hardcodes the mailer. Use Mail::from_env and MAIL_MAILER.")
+                if not re.search(r'\bMail::from_env\s*\(', source):
+                    fail(f"Cannot establish the active mailer in {source_path}. Use Mail::from_env.")
+                continue
+            simple = re.search(rf'\bfn\s+{section}\b[^{{]*\{{\s*'
+                               rf'{section_type}::from_env\(env\)\s*\}}', source)
+            if simple:
+                continue
+            if section == "database" and declaration:
+                body = source[declaration.end():].split("}", 1)[0]
+                if stock_db.fullmatch(body):
+                    continue
+            fail(f"Cannot infer the {section} settings in {source_path}. "
+                 f"Use {section_type}::from_env or the stock database configuration.")
+    for section in section_types:
+        if re.search(rf'\.\s*{section}\s*(?:=|\.\s*default\s*=)', app_source):
+            fail(f"src/app.rs overrides the {section} section. Use the matching environment settings.")
+    mail_sources = "\n".join(path.read_text(encoding="utf-8") for path in Path("src").rglob("*.rs"))
+    smtp_registered = all(re.search(pattern, mail_sources) for pattern in (
+        r'\badd_mailer\s*\(\s*"smtp"', r'\bextend\s*\(\s*"smtp"'))
+    health_route = re.search(r'\.health\(\s*"([^"]+)"\s*\)', app_source)
+else:
+    sources = {path: path.read_text(encoding="utf-8") for path in application_go_files()}
+    app_source = "\n".join(text for path, text in sources.items()
+                           if path.name == "main.go" or path.parts[0] == "bootstrap")
+    for path, source in sources.items():
+        if re.search(r'\b(?:cfg|config)\.(?:Database|Session|Cache|Queue|Redis|Broadcasting|Reverb|Mail)'
+                     r'(?:\.[\w.]+)?\s*=[^=]', source):
+            fail(f"{path} overrides Laravel connection settings. Use the matching environment variables.")
+    mail_sources = "\n".join(sources.values())
+    smtp_registered = bool(re.search(
+        r'\.Mailer\s*\(\s*"smtp"|\bMailers\s*:\s*map\[string\]mail\.Transport\s*\{[^}]*"smtp"\s*:',
+        mail_sources))
+    health_route = re.search(r'\bHealth\s*:\s*"([^"]+)"', app_source)
 
 drivers = {"postgres": "postgres", "postgresql": "postgres", "mysql": "mysql", "sqlite": "sqlite"}
 database_url = env.get("DATABASE_URL", "")
-scheme = database_url.split(":", 1)[0] if database_url else ""
-connection = env.get("DB_CONNECTION") or drivers.get(scheme, "postgres")
-database = drivers.get(connection)
-if not database or (scheme and drivers.get(scheme) != database):
-    fail("Unsupported or conflicting DB_CONNECTION and DATABASE_URL. "
-         "Choose matching postgres, mysql, or sqlite settings in .env.")
+scheme = database_url.split(":", 1)[0].lower() if database_url else ""
+if framework == "go":
+    database = drivers.get(scheme)
+    if not database:
+        fail("Set DATABASE_URL in .env to the Go application's postgres, mysql, or sqlite connection.")
+    connection = env.get("DB_CONNECTION") or "default"
+else:
+    connection = env.get("DB_CONNECTION") or drivers.get(scheme, "postgres")
+    database = drivers.get(connection)
+    if not database or (scheme and drivers.get(scheme) != database):
+        fail("Unsupported or conflicting DB_CONNECTION and DATABASE_URL. "
+             "Choose matching postgres, mysql, or sqlite settings in .env.")
 if any(env.get(key) for key in ("DB_READ_HOSTS", "DB_WRITE_URL")):
     fail("DB_READ_HOSTS or DB_WRITE_URL configures additional endpoints. "
          "Clear those settings in the local .env to use a single Compose database.")
+if framework == "go":
+    driver_import = re.search(rf'(?:^|\n)\s*(?:import\s+)?(?:(\w+)\s+)?'
+                              rf'"go\.laravel\.com/db/{database}"', app_source)
+    alias = (driver_import[1] or database) if driver_import else database
+    if not driver_import or not re.search(rf'\b{alias}\.Driver\b', app_source):
+        fail(f"DATABASE_URL selects {database}, but bootstrap does not register its Go driver. "
+             f"Import go.laravel.com/db/{database} and include {database}.Driver in Options.Drivers.")
 features = {"database-" + database}
 
 choices = {
@@ -736,7 +824,14 @@ for key, (default, supported) in choices.items():
 worker_connections = sorted({
     value for key, value in selected.items() if key.endswith("QUEUE_CONNECTION") and value in ("database", "redis")
 })
-redis = "redis" in selected.values()
+cache_stores = {selected["CACHE_STORE"]}
+if framework == "go" and "failover" in cache_stores:
+    cache_stores = {store.strip().lower() for store in env.get("CACHE_FAILOVER_STORES", "").split(",")
+                    if store.strip()} or {"database", "memory"}
+    unsupported = cache_stores - (choices["CACHE_STORE"][1] - {"failover"})
+    if unsupported:
+        fail("Unsupported CACHE_FAILOVER_STORES entries: " + ", ".join(sorted(unsupported)) + ".")
+redis = "redis" in selected.values() or "redis" in cache_stores
 reverb = selected["BROADCAST_CONNECTION"] == "reverb"
 if redis:
     features.add("redis")
@@ -744,8 +839,8 @@ if redis:
                 "SESSION_CONNECTION"):
         relevant = {
             "REDIS_QUEUE_CONNECTION": "redis" in [value for name, value in selected.items() if "QUEUE" in name],
-            "REDIS_CACHE_CONNECTION": selected["CACHE_STORE"] == "redis",
-            "REDIS_CACHE_LOCK_CONNECTION": selected["CACHE_STORE"] == "redis",
+            "REDIS_CACHE_CONNECTION": "redis" in cache_stores,
+            "REDIS_CACHE_LOCK_CONNECTION": "redis" in cache_stores,
             "SESSION_CONNECTION": selected["SESSION_DRIVER"] == "redis",
         }
         if relevant[key] and env.get(key) not in (None, "", "default", "cache"):
@@ -757,15 +852,14 @@ if reverb:
             fail(f"BROADCAST_CONNECTION=reverb requires {key} in .env.")
 if selected["SESSION_DRIVER"] == "database" and env.get("SESSION_CONNECTION") not in (None, "", connection):
     fail("SESSION_CONNECTION selects a separate database. Use the default for the local stack.")
-if selected["CACHE_STORE"] == "database" and env.get("DB_CACHE_CONNECTION") not in (None, "", connection):
-    fail("DB_CACHE_CONNECTION selects a separate database. Use the default for the local stack.")
+if "database" in cache_stores:
+    for key in ("DB_CACHE_CONNECTION", "DB_CACHE_LOCK_CONNECTION"):
+        if env.get(key) not in (None, "", connection):
+            fail(f"{key} selects a separate database. Use the default for the local stack.")
 for key in ("DB_QUEUE_CONNECTION", "DB_QUEUE_FAILED_CONNECTION"):
     if env.get(key) not in (None, "", connection):
         fail(f"{key} selects a separate database. Use the default for the local stack.")
 
-mail_sources = "\n".join(path.read_text(encoding="utf-8") for path in Path("src").rglob("*.rs"))
-smtp_registered = all(re.search(pattern, mail_sources) for pattern in (
-    r'\badd_mailer\s*\(\s*"smtp"', r'\bextend\s*\(\s*"smtp"'))
 smtp_url = bool(re.search(r'"(?:MAIL_URL|SMTP_URL)"', mail_sources))
 smtp_host = all(re.search(r'"' + key + r'"', mail_sources) for key in ("MAIL_HOST", "MAIL_PORT"))
 smtp_compatible = smtp_registered and (smtp_url or smtp_host)
@@ -938,12 +1032,15 @@ else:
 
 overrides = {
     "APP_ENV": "local", "APP_URL": app_url, "INERTIA_SSR": "false",
-    "LOG_CHANNEL": "stderr", "DB_CONNECTION": connection, "MAIL_MAILER": "smtp" if mailpit else "log",
+    "LOG_CHANNEL": "stderr", "MAIL_MAILER": "smtp" if mailpit else "log",
+    "DOCKER_LARAVEL_FRAMEWORK": framework,
     "DOCKER_VITE_ORIGIN": vite_url, "DOCKER_VITE_HOST": vite_host,
     "DOCKER_VITE_PORT": tls_port if https else vite_port,
     "DOCKER_APP_HOSTS": " ".join([domain, *aliases] if https else ["localhost", "127.0.0.1"]),
     "DOCKER_WILDCARD_DOMAIN": domain if wildcard else "",
 }
+if framework == "rust":
+    overrides["DB_CONNECTION"] = connection
 services = {}
 volumes = {"cache": {}, "node-modules": {}}
 
@@ -987,7 +1084,8 @@ else:
         sqlite_path = str(path.relative_to(Path.cwd()))
     except ValueError:
         fail("SQLite DATABASE_URL must name a file inside the project. Use a project-relative path.")
-    overrides["DATABASE_URL"] = "sqlite://" + quote(sqlite_path) + "?mode=rwc"
+    sqlite_uri = "sqlite:" if framework == "go" else "sqlite://"
+    overrides["DATABASE_URL"] = sqlite_uri + quote(sqlite_path) + "?mode=rwc"
     overrides["DOCKER_SQLITE_PARENT"] = str(Path(sqlite_path).parent)
 
 if redis:
@@ -1032,18 +1130,20 @@ common = {
 if not env.get("APP_KEY"):
     common["env_file"] = ["./app-key.env"]
 services["init"] = common | {"profiles": ["tools"], "command": ["prepare"]}
-health_route = re.search(r'\.health\(\s*"([^"]+)"\s*\)', app_source)
 app_health_path = health_override or (health_route[1] if health_route else "/")
 if not re.fullmatch(r"/[A-Za-z0-9/_~.-]*", app_health_path):
     fail("LARAVEL_DOCKER_HEALTH_PATH must be a simple relative HTTP path.")
 services["app"] = common | {
-    "build": {"context": "build", "args": {"RUST_IMAGE": "rust:" + (rust + "-" if rust else "") + "bookworm",
-                                         "NODE_IMAGE": f"node:{node}-bookworm-slim", "DEV_UID": uid, "DEV_GID": gid}},
+    "build": {"context": "build", "args": {
+        "BACKEND_IMAGE": backend_image, "FRAMEWORK": framework,
+        "NODE_IMAGE": f"node:{node}-bookworm-slim", "DEV_UID": uid, "DEV_GID": gid,
+    }},
     "command": ["app"], "ports": [] if https else published(app_port, 8000),
     "healthcheck": health(["CMD", "curl", "-fsS", f"http://127.0.0.1:8000{app_health_path}"]),
     "depends_on": {service: {"condition": "service_healthy"} for service in support_services},
 }
 worker_services = []
+worker_path = "/cache/go-bin/" if framework == "go" else "/cache/target/debug/"
 for worker_connection in worker_connections:
     worker_name = "worker" if worker_connection == default_queue else "worker-" + worker_connection
     worker_services.append(worker_name)
@@ -1051,7 +1151,7 @@ for worker_connection in worker_connections:
         "command": ["worker", worker_connection],
         "depends_on": {"app": {"condition": "service_healthy"}},
         "healthcheck": health(["CMD", "pgrep", "-f",
-                               f"^/cache/target/debug/[^ ]+ queue:work {worker_connection}$"]),
+                               f"^{worker_path}[^ ]+ queue:work {worker_connection}$"]),
     }
 services["vite"] = common | {"command": ["vite"], "ports": [] if https else published(vite_port, 5173),
                             "healthcheck": health(["CMD", "curl", "-fsS", "http://127.0.0.1:5173/@vite/client"])}
@@ -1143,19 +1243,20 @@ PYTHON
 
 cat > "$stage/build/Dockerfile" <<'DOCKERFILE'
 ARG NODE_IMAGE=node:22-bookworm-slim
-ARG RUST_IMAGE=rust:bookworm
+ARG BACKEND_IMAGE=rust:bookworm
 FROM ${NODE_IMAGE} AS node
-FROM ${RUST_IMAGE}
+FROM ${BACKEND_IMAGE}
 COPY --from=node /usr/local/ /usr/local/
 COPY toolchain/ /toolchain/
-RUN cd /toolchain && rustup show >/dev/null
+ARG FRAMEWORK
+RUN if [ "$FRAMEWORK" = rust ]; then cd /toolchain && rustup show >/dev/null && chmod -R a+rX /usr/local/rustup; fi
 ARG DEV_UID
 ARG DEV_GID
-RUN mkdir -p /cache/home /cache/cargo /cache/target /workspace/node_modules \
-    && chown -R "${DEV_UID}:${DEV_GID}" /cache /workspace \
-    && chmod -R a+rX /usr/local/rustup
+RUN mkdir -p /cache/home /cache/cargo /cache/target /cache/go-build /cache/go-mod /cache/go-bin /workspace/node_modules \
+    && chown -R "${DEV_UID}:${DEV_GID}" /cache /workspace
 ENV HOME=/cache/home CARGO_HOME=/cache/cargo CARGO_TARGET_DIR=/cache/target \
-    CARGO_BUILD_BUILD_DIR=/cache/target/build CARGO_BUILD_JOBS=6
+    CARGO_BUILD_BUILD_DIR=/cache/target/build CARGO_BUILD_JOBS=6 \
+    GOCACHE=/cache/go-build GOMODCACHE=/cache/go-mod GOTOOLCHAIN=local
 WORKDIR /workspace
 USER ${DEV_UID}:${DEV_GID}
 DOCKERFILE
@@ -1175,19 +1276,37 @@ directory=.laravel-rust-docker
 case "$1" in
     prepare)
         if [[ -n ${DOCKER_SQLITE_PARENT:-} ]]; then mkdir -p -- "$DOCKER_SQLITE_PARENT"; fi
-        rustc --version
         node --version
-        cargo_args=()
-        [[ ! -f Cargo.lock ]] || cargo_args+=(--locked)
         python3 "$directory/dev.py" install &
         frontend_pid=$!
         trap 'kill "$frontend_pid" 2>/dev/null || true' EXIT
-        cargo tree --edges normal --depth 1 --prefix none --format '{p}|{f}' "${cargo_args[@]}" |
-            python3 "$directory/dev.py" features
-        cargo build --locked
+        if [[ $DOCKER_LARAVEL_FRAMEWORK == go ]]; then
+            go version
+            go list -mod=readonly -m -f 'Laravel Go {{.Version}}' go.laravel.com
+            go build -mod=readonly -o /cache/go-bin/command .
+        else
+            rustc --version
+            cargo_args=()
+            [[ ! -f Cargo.lock ]] || cargo_args+=(--locked)
+            cargo tree --edges normal --depth 1 --prefix none --format '{p}|{f}' "${cargo_args[@]}" |
+                python3 "$directory/dev.py" features
+            cargo build --locked
+        fi
         wait "$frontend_pid"
         ;;
-    key) exec cargo run --locked --quiet -- --no-interaction key:generate --show ;;
+    key)
+        if [[ $DOCKER_LARAVEL_FRAMEWORK == go ]]; then
+            exec /cache/go-bin/command key:generate --show
+        fi
+        exec cargo run --locked --quiet -- --no-interaction key:generate --show
+        ;;
+    command)
+        shift
+        if [[ $DOCKER_LARAVEL_FRAMEWORK == go ]]; then
+            exec go run -mod=readonly . "$@"
+        fi
+        exec cargo run --locked -- "$@"
+        ;;
     app) exec python3 "$directory/dev.py" watch serve --host=0.0.0.0 --port=8000 ;;
     worker) exec python3 "$directory/dev.py" watch queue:work "$2" ;;
     vite) exec python3 "$directory/dev.py" vite ;;
@@ -1273,13 +1392,30 @@ def frontend(action):
 
 
 def watch(arguments):
-    paths = [Path(name) for name in ("src", "database/migrations", "database/schema",
-                                     "resources/views", "Cargo.toml", "Cargo.lock", "build.rs", ".env")]
+    go = os.environ["DOCKER_LARAVEL_FRAMEWORK"] == "go"
+    if go:
+        binary = "/cache/go-bin/" + "-".join(arguments[:2] if arguments[0] == "queue:work" else arguments[:1])
+        command = ["bash", "-c", 'go build -mod=readonly -o "$1" . && exec "$1" "${@:2}"',
+                   "laravel-go", binary, *arguments]
+        paths = ("go.mod", "go.sum", "database/migrations", "database/schema", "resources/views", ".env")
+    else:
+        command = ["cargo", "run", "--locked", "--quiet", "--", *arguments]
+        paths = ("src", "database/migrations", "database/schema", "resources/views",
+                 "Cargo.toml", "Cargo.lock", "build.rs", ".env")
+
+    def source_files():
+        for name in paths:
+            path = Path(name)
+            yield from path.rglob("*") if path.is_dir() else (path,)
+        if go:
+            for root, folders, files in os.walk("."):
+                folders[:] = [name for name in folders if not name.startswith(".")
+                              and name not in {"node_modules", "public", "storage", "vendor"}]
+                yield from (Path(root) / name for name in files
+                            if name.endswith(".go") and not name.endswith("_test.go"))
 
     def snapshot():
-        return {str(file): file.stat().st_mtime_ns for path in paths
-                for file in (path.rglob("*") if path.is_dir() else [path])
-                if file.is_file()}
+        return {str(file): file.stat().st_mtime_ns for file in source_files() if file.is_file()}
 
     def stop(signum, frame):
         raise SystemExit(128 + signum)
@@ -1300,8 +1436,7 @@ def watch(arguments):
             old = snapshot()
         except FileNotFoundError:
             continue
-        process = subprocess.Popen(["cargo", "run", "--locked", "--quiet", "--", *arguments],
-                                   start_new_session=True)
+        process = subprocess.Popen(command, start_new_session=True)
         try:
             # Keep watching after the command exits so an edit can repair a compilation failure.
             while True:
