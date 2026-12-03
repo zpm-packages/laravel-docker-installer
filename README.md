@@ -1,6 +1,6 @@
 # Laravel Docker Installer
 
-Paste this one-time setup into Bash to load `laracker` and `laravel`. Add it to your Bash startup file to load both in new terminals.
+Paste this line into Bash to load the `laracker` installer. Add it to your Bash startup file to keep it across sessions.
 
 ```bash
 laracker_setup=$(set -o pipefail; curl -fsSL https://raw.githubusercontent.com/zpm-packages/laravel-docker-installer/main/laravel-docker-installer.sh | bash -s -- --shell) && eval "$laracker_setup" && unset laracker_setup
@@ -40,10 +40,20 @@ Ports are picked and remembered per app. The script prints the URLs, a log comma
 
 ## Run commands and stop
 
-From the app root or any subdirectory, `laravel` uses that project's Docker stack. Run migrations when you're ready to set up the database.
+After installation, `laracker` loads the generated project commands in your shell. From the app root or a subdirectory, commands such as `laravel`, `npm`, and `node` run in that project's containers.
 
 ```bash
 laravel migrate
+```
+
+```bash
+npm run types:check
+```
+
+In a new terminal, load the commands from the app root.
+
+```bash
+source .laravel-rust-docker/project.sh
 ```
 
 To stop the stack, replace `logs -f` in the printed Compose command with `stop`. The app key and database data persist across stops and reruns.

@@ -13,7 +13,7 @@ Usage: laravel-docker-installer [--rust | --go] [options] [app-name]
        laravel-docker-installer --existing [options]
        laravel-docker-installer --shell
 
---shell prints the Bash functions for laracker and laravel.
+--shell prints the Bash function for laracker.
 
 Creates a Laravel app and starts its Docker stack. The default app name is my-app.
 --rust or --go selects the framework. New apps default to Rust.
@@ -49,48 +49,19 @@ HELP
 
 shell_bindings() {
     cat <<'BASH'
-laracker() (
-    set -o pipefail
-    curl -fsSL https://raw.githubusercontent.com/zpm-packages/laravel-docker-installer/main/laravel-docker-installer.sh |
-        bash -s -- "$@"
-)
-BASH
-    laravel_binding
+laracker() {
+    local project_commands
+    # Capture the activation path separately so installation output stays visible.
+    {
+        project_commands=$(
+            set -o pipefail
+            curl -fsSL https://raw.githubusercontent.com/zpm-packages/laravel-docker-installer/main/laravel-docker-installer.sh |
+                LARACKER_LOAD_PROJECT=yes bash -s -- "$@" 3>&1 >&4 4>&-
+        ) || return
+    } 4>&1
+    if [[ -n $project_commands ]]; then source "$project_commands"; fi
 }
-
-laravel_binding() {
-    cat <<'LARAVEL'
-laravel() (
-    local project_dir managed
-    local -a tty=()
-    project_dir=$(pwd -P) || return
-    managed=.laravel-rust-docker
-
-    while [[ ! -f $project_dir/$managed/compose.yaml ]]; do
-        if [[ $project_dir == / ]]; then
-            if type -P laravel >/dev/null; then
-                command laravel "$@"
-                return
-            fi
-            printf '%s\n' 'Run laravel from an application set up with laracker.' >&2
-            return 1
-        fi
-        project_dir=${project_dir%/*}
-        project_dir=${project_dir:-/}
-    done
-
-    if [[ ! -f $project_dir/$managed/laravel.bash ]]; then
-        printf '%s\n' 'Run laracker --existing from the application root to enable this binding.' >&2
-        return 1
-    fi
-    if [[ ! -t 0 || ! -t 1 ]]; then tty=(-T); fi
-
-    # Use the project name in the generated Compose file.
-    unset COMPOSE_PROJECT_NAME
-    docker compose --env-file /dev/null -f "$project_dir/$managed/compose.yaml" \
-        exec "${tty[@]}" app bash "$managed/dev.sh" laravel "$@"
-)
-LARAVEL
+BASH
 }
 
 main() {
@@ -1361,23 +1332,72 @@ case "$1" in
         fi
         exec cargo run --locked -- "$@"
         ;;
+    npm|npx|node|pnpm|yarn) exec python3 "$directory/dev.py" frontend-command "$@" ;;
     app) exec python3 "$directory/dev.py" watch serve --host=0.0.0.0 --port=8000 ;;
     worker) exec python3 "$directory/dev.py" watch queue:work "$2" ;;
     vite) exec python3 "$directory/dev.py" vite ;;
     reverb) exec python3 "$directory/dev.py" watch reverb:start ;;
 esac
 DEV
-{
-    printf '#!/usr/bin/env bash\n'
-    laravel_binding
-    cat <<'LARAVEL'
+cat > "$stage/project.sh" <<'PROJECT'
+#!/usr/bin/env bash
+
+_laracker_project_command() (
+    local tool=$1 project_dir managed=.laravel-rust-docker service=vite
+    local -a tty=()
+    shift
+    case "$tool" in
+        laravel) service=app ;;
+        npm|npx|node|pnpm|yarn) ;;
+        *) printf 'Unknown project command: %s\n' "$tool" >&2; return 1 ;;
+    esac
+    project_dir=$(pwd -P) || return
+
+    while [[ ! -f $project_dir/$managed/compose.yaml ]]; do
+        if [[ $project_dir == / ]]; then
+            command "$tool" "$@"
+            return
+        fi
+        project_dir=${project_dir%/*}
+        project_dir=${project_dir:-/}
+    done
+
+    if [[ ! -f $project_dir/$managed/project.sh ]]; then
+        printf '%s\n' 'Run laracker --existing from the application root to update its project commands.' >&2
+        return 1
+    fi
+    if [[ ! -t 0 || ! -t 1 ]]; then tty=(-T); fi
+
+    # Use the project name in the generated Compose file.
+    unset COMPOSE_PROJECT_NAME
+    docker compose --env-file /dev/null -f "$project_dir/$managed/compose.yaml" \
+        exec "${tty[@]}" "$service" bash "$managed/dev.sh" "$tool" "$@"
+)
+
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    if [[ $# -eq 0 ]]; then
+        printf 'Usage: %s {laravel|npm|npx|node|pnpm|yarn} [arguments]\n' "${0##*/}" >&2
+        exit 1
+    fi
     cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." || exit
-    laravel "$@"
+    _laracker_project_command "$@"
+else
+    laravel() { _laracker_project_command laravel "$@"; }
+    npm() { _laracker_project_command npm "$@"; }
+    npx() { _laracker_project_command npx "$@"; }
+    node() { _laracker_project_command node "$@"; }
+    pnpm() { _laracker_project_command pnpm "$@"; }
+    yarn() { _laracker_project_command yarn "$@"; }
 fi
+PROJECT
+cat > "$stage/laravel.bash" <<'LARAVEL'
+#!/usr/bin/env bash
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    exec "$(dirname -- "${BASH_SOURCE[0]}")/project.sh" laravel "$@"
+fi
+source "$(dirname -- "${BASH_SOURCE[0]}")/project.sh"
 LARAVEL
-} > "$stage/laravel.bash"
-chmod +x "$stage/laravel.bash"
+chmod +x "$stage/project.sh" "$stage/laravel.bash"
 cat > "$stage/dev.py" <<'DEV'
 import hashlib
 import json
@@ -1405,20 +1425,28 @@ def features():
     print(version.replace("laravel-rust v", "Laravel Rust ", 1) + " with " + ", ".join(sorted(needed)))
 
 
-def frontend(action):
+def frontend(action, arguments):
     config = json.loads((directory / "frontend.json").read_text())
     manager, spec = config["manager"], config["managerSpec"]
+    corepack = ["npx", "--yes", "--package", "corepack", "corepack"]
     if manager == "npm":
         runner = ["npx", "--yes", "--package", spec, "npm"] if spec else ["npm"]
         install = ["ci", "--no-audit", "--no-fund"]
     else:
-        runner = ["npx", "--yes", "--package", "corepack", "corepack", manager]
+        runner = corepack + [manager]
         install = ["install", "--frozen-lockfile"] if manager == "pnpm" or spec.startswith("yarn@1.") else [
             "install", "--immutable"
         ]
 
     def execute(command):
         os.execvp(command[0], command)
+
+    if action == "frontend-command":
+        if arguments[0] == manager:
+            execute(runner + arguments[1:])
+        if arguments[0] in {"pnpm", "yarn"}:
+            execute(corepack + arguments)
+        execute(arguments)
 
     if action == "vite":
         command = config["command"]
@@ -1519,8 +1547,8 @@ def watch(arguments):
 match sys.argv[1]:
     case "features":
         features()
-    case "install" | "vite":
-        frontend(sys.argv[1])
+    case "install" | "vite" | "frontend-command":
+        frontend(sys.argv[1], sys.argv[2:])
     case "watch":
         watch(sys.argv[2:])
 DEV
@@ -1537,7 +1565,7 @@ apply_configuration() {
     render_configuration
     # Detect edits before replacing managed templates; never overwrite a file we don't own.
     local -a checked_files=(.gitignore build/.dockerignore build/Dockerfile compose.yaml dev.sh dev.py
-        frontend.json laravel.bash ports.json required-features vite.config.mjs build/toolchain/.keep)
+        frontend.json laravel.bash ports.json project.sh required-features vite.config.mjs build/toolchain/.keep)
     local toolchain
     if [[ -f $stage/Caddyfile ]]; then checked_files+=(Caddyfile); fi
     : > "$stage/build/toolchain/.keep"
@@ -1686,10 +1714,13 @@ if [[ $https == yes ]]; then
     printf 'Import this local root certificate into that machine’s trust store\n%s/%s\n' "$root" "$ca_file"
 fi
 if [[ $mailpit == yes ]]; then printf 'Mailpit  http://localhost:%s\n' "$mail_port"; fi
-printf 'Project Laravel CLI  %q\n' "$root/$managed/laravel.bash"
+printf 'Project commands  %q\n' "$root/$managed/project.sh"
 printf 'Follow logs with:'
 printf ' %q' "${compose[@]}" logs -f
 printf '\n'
+if [[ ${LARACKER_LOAD_PROJECT:-} == yes ]]; then
+    printf '%s\n' "$root/$managed/project.sh" >&3
+fi
 }
 
 main "$@"
