@@ -3,7 +3,7 @@
 Paste this one-line function into Bash. To keep the command across sessions, add it to `~/.bashrc` or your Bash login profile.
 
 ```bash
-laravel-docker() (set -o pipefail; curl -fsSL https://raw.githubusercontent.com/zpm-packages/laravel-rust-dev-tools/main/laravel-docker.sh | bash -s -- "$@")
+laravel-docker() (set -o pipefail; curl -fsSL https://raw.githubusercontent.com/zpm-packages/laravel-docker-installer/main/laravel-docker.sh | bash -s -- "$@")
 ```
 
 ## Create and start an app

@@ -45,7 +45,7 @@ HELP
 }
 
 main() {
-    local name=my-app name_set=no frontend=react existing=no mailpit=auto framework= detected
+    local name=my-app name_set=no frontend=react existing=no mailpit_request=auto framework= detected
     local https=yes https_requested=no http_requested=no
     local hostname=${LARAVEL_DOCKER_DOMAIN:-} wildcard_domains= argument
     for argument in "$@"; do
@@ -64,7 +64,7 @@ main() {
                 fi
                 frontend=${argument#--}
                 ;;
-            --mailpit) mailpit=requested ;;
+            --mailpit) mailpit_request=requested ;;
             --http) http_requested=yes ;;
             --https) https_requested=yes ;;
             --hostname=*)
@@ -586,7 +586,7 @@ render_configuration() {
     collect_listeners
     docker run --rm --user "$(id -u):$(id -g)" --mount "$project_mount" \
         --mount "type=bind,source=$root/$stage,target=/out" -w /project python:3.12-slim \
-        python /out/configure.py "$framework" "$project" "$node_version" "$mailpit" "$(id -u)" "$(id -g)" \
+        python /out/configure.py "$framework" "$project" "$node_version" "$mailpit_request" "$(id -u)" "$(id -g)" \
         "${LARAVEL_DOCKER_HEALTH_PATH:-}" "$https" "${root##*/}" "$hostname" "$wildcard_domains" \
         "${port_overrides[@]}"
 }
