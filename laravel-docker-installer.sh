@@ -9,8 +9,10 @@ fail() {
 
 usage() {
     cat <<'HELP'
-Usage: laravel-docker [--rust | --go] [options] [app-name]
-       laravel-docker --existing [options]
+Usage: laravel-docker-installer [--rust | --go] [options] [app-name]
+       laravel-docker-installer --existing [options]
+
+The README shows how to bind the short command laracker.
 
 Creates a Laravel app and starts its Docker stack. The default app name is my-app.
 --rust or --go selects the framework. New apps default to Rust.

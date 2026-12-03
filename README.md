@@ -1,9 +1,15 @@
-# Laravel Docker
+# Laravel Docker Installer
 
-Paste this one-line function into Bash. To keep the command across sessions, add it to `~/.bashrc` or your Bash login profile.
+Paste this line into Bash to bind `laracker`. To keep it, add the line to `~/.bashrc` or your Bash login profile.
 
 ```bash
-laravel-docker() (set -o pipefail; curl -fsSL https://raw.githubusercontent.com/zpm-packages/laravel-docker-installer/main/laravel-docker.sh | bash -s -- "$@")
+laracker() (set -o pipefail; curl -fsSL https://raw.githubusercontent.com/zpm-packages/laravel-docker-installer/main/laravel-docker-installer.sh | bash -s -- "$@")
+```
+
+To also use the full command name, add this line after the `laracker` binding.
+
+```bash
+laravel-docker-installer() { laracker "$@"; }
 ```
 
 ## Create and start an app
@@ -11,17 +17,17 @@ laravel-docker() (set -o pipefail; curl -fsSL https://raw.githubusercontent.com/
 Run from the directory where you want the new app.
 
 ```bash
-laravel-docker --rust --vue --mailpit "My Rust Vue App"
+laracker --rust --vue --mailpit "My Rust Vue App"
 ```
 
 ```bash
-laravel-docker --go --svelte --mailpit "My Go Svelte App"
+laracker --go --svelte --mailpit "My Go Svelte App"
 ```
 
 Start or update an existing Rust or Go app from its project root.
 
 ```bash
-laravel-docker --existing
+laracker --existing
 ```
 
 ## Options
