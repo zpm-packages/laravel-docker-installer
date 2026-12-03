@@ -40,7 +40,7 @@ Ports are picked and remembered per app. The script prints the URLs, a log comma
 
 ## Run commands and stop
 
-After installation, `laracker` loads the generated project commands in your shell. From the app root or a subdirectory, commands such as `laravel`, `npm`, and `node` run in that project's containers.
+The installer sets up Bash once so `laravel`, `npm`, and `node` work in new terminals. From an installed app's root or a subdirectory, they run in that project's containers.
 
 ```bash
 laravel migrate
@@ -48,12 +48,6 @@ laravel migrate
 
 ```bash
 npm run types:check
-```
-
-In a new terminal, load the commands from the app root.
-
-```bash
-source .laravel-rust-docker/project.sh
 ```
 
 To stop the stack, replace `logs -f` in the printed Compose command with `stop`. The app key and database data persist across stops and reruns.
