@@ -171,16 +171,34 @@ configure_local_https() (
 )
 
 configure_chromium_trust() {
-    local certificate=$1 nickname=$2 base database manual=no
+    local certificate=$1 nickname=$2 package_dir=$3/nss-tools base database certutil manual=no
+    local -a databases=()
     # Chromium uses the legacy NSS database when it exists, including inside a Snap home.
     for base in "$HOME" "$HOME/snap/chromium/current" "$HOME/snap/chromium/common"; do
         database=$base/.pki/nssdb
         if [[ ! -f $database/cert9.db ]]; then
             database=$base/.local/share/pki/nssdb
         fi
-        [[ -f $database/cert9.db ]] || continue
-        if ! command -v certutil >/dev/null ||
-            ! certutil -A -d "sql:$database" -n "$nickname" -t 'C,,' -i "$certificate"; then
+        if [[ -f $database/cert9.db ]]; then
+            databases+=("$database")
+        fi
+    done
+    if (( ${#databases[@]} == 0 )); then return; fi
+
+    if ! certutil=$(command -v certutil) && command -v apt-get >/dev/null && command -v dpkg-deb >/dev/null; then
+        # Debian and Ubuntu can provide certutil without a system package install.
+        if mkdir -p -- "$package_dir" && (
+            cd -- "$package_dir" &&
+            apt-get -qq -o Acquire::Retries=0 -o Acquire::http::Timeout=8 -o Acquire::https::Timeout=8 \
+                download libnss3-tools &&
+            dpkg-deb --extract ./libnss3-tools_*.deb .
+        ) >/dev/null 2>&1; then
+            certutil=$package_dir/usr/bin/certutil
+        fi
+    fi
+
+    for database in "${databases[@]}"; do
+        if [[ -z $certutil ]] || ! "$certutil" -A -d "sql:$database" -n "$nickname" -t 'C,,' -i "$certificate"; then
             manual=yes
         fi
     done
@@ -2047,7 +2065,7 @@ if [[ $https == yes ]]; then
             host_configured=yes
             printf '\nConfigured local HTTPS in /etc/hosts and the system trust store.\n'
             if [[ ${OSTYPE:-} == linux* ]]; then
-                configure_chromium_trust "$root/$ca_file" "$project"
+                configure_chromium_trust "$root/$ca_file" "$project" "$root/$stage"
             fi
         else
             printf '\nAutomatic HTTPS host setup failed. See the manual setup below.\n' >&2
