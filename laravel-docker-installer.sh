@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 ZPM Packages. Released under the MIT License.
-# Laracker system launcher.
 set -euo pipefail
 
 fail() {
@@ -15,7 +14,7 @@ Usage: laravel-docker-installer [--rust | --go] [options] [app-name]
        laravel-docker-installer --install
        laravel-docker-installer --shell
 
---install installs laracker in /usr/local/bin for all users.
+--install adds a launcher in /usr/local/bin that runs the current GitHub installer.
 --shell prints the Bash function for laracker.
 
 Creates a Laravel app and starts its Docker stack. The default app name is my-app.
@@ -63,8 +62,7 @@ as_admin() {
 }
 
 install_command() {
-    local installer=${BASH_SOURCE[0]:-} destination=/usr/local/bin/laracker
-    [[ -f $installer ]] || fail 'Save the installer to a file before running --install.'
+    local destination=/usr/local/bin/laracker
     as_admin /bin/bash -ec '
         destination=$1
         mkdir -p /usr/local/bin
@@ -79,7 +77,13 @@ install_command() {
         /bin/bash -n "$staged"
         chmod 0755 "$staged"
         mv -f -- "$staged" "$destination"
-    ' laracker-install "$destination" < "$installer"
+    ' laracker-install "$destination" <<'LAUNCHER'
+#!/usr/bin/env bash
+# Laracker system launcher.
+set -o pipefail
+curl -fsSL https://raw.githubusercontent.com/zpm-packages/laravel-docker-installer/main/laravel-docker-installer.sh |
+    bash -s -- "$@"
+LAUNCHER
     printf 'Installed %s\n' "$destination"
 }
 

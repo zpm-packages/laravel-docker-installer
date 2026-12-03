@@ -2,24 +2,17 @@
 
 ## Install `laracker` system-wide
 
-From this repository, run the installer once in Bash. It uses `sudo` to install `/usr/local/bin/laracker` for every user. The command works from any directory and stays installed after logout and reboot.
-
-```bash
-bash ./laravel-docker-installer.sh --install
-```
-
-To download and install from GitHub in one step, run this in Bash.
+Run this once from any directory in Bash. It uses `sudo` to install a launcher at `/usr/local/bin/laracker` for every user. The launcher stays installed after logout and reboot and runs the current installer from GitHub each time you call it.
 
 ```bash
 (
-    installer=$(mktemp) || exit
-    trap 'rm -f -- "$installer"' EXIT
-    curl -fsSL https://raw.githubusercontent.com/zpm-packages/laravel-docker-installer/main/laravel-docker-installer.sh -o "$installer" &&
-        bash "$installer" --install
+    set -o pipefail
+    curl -fsSL https://raw.githubusercontent.com/zpm-packages/laravel-docker-installer/main/laravel-docker-installer.sh |
+        bash -s -- --install
 )
 ```
 
-Run the same installation command with a newer copy to update `laracker`. If you previously loaded the Bash function with `--shell`, remove its setup line or function from your startup file and open a new terminal to pick up the installed executable.
+If you previously loaded the Bash function with `--shell`, remove its setup line or function from your startup file and open a new terminal to pick up the installed launcher.
 
 ## Create and start an app
 
