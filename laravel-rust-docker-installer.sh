@@ -1,0 +1,950 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 ZPM Packages. Released under the MIT License.
+set -euo pipefail
+
+main() {
+fail() { printf 'Laravel Rust Docker: %s\n' "$*" >&2; exit 1; }
+
+mailpit=auto
+https=no
+hostname=${LARAVEL_DOCKER_DOMAIN:-}
+wildcard_domains=
+while (( $# )); do
+    case "$1" in
+        -h|--help)
+            cat <<'HELP'
+Usage: bash laravel-rust-docker-installer.sh [options]
+       curl -fsSL URL | bash -s -- [options]
+
+Run from the Laravel Rust application root. Requires Bash, Docker and Docker Compose.
+--mailpit requests Mailpit even when the configured default mailer is log.
+--https sets up HTTPS for an appname.test domain and prints host setup instructions.
+--hostname=my-app.test sets the local hostname and enables HTTPS.
+--wildcard-domains=app,dev,www adds specific subdomains and enables HTTPS.
+--wildcard-domains='*' serves any one-level subdomain and enables HTTPS.
+
+Optional environment variables:
+  LARAVEL_DOCKER_APP_PORT       Host HTTP port (default 8000)
+  LARAVEL_DOCKER_VITE_PORT      Host Vite port (default 5173)
+  LARAVEL_DOCKER_REVERB_PORT    Host Reverb port for HTTP mode (default 8080)
+  LARAVEL_DOCKER_MAILPIT_PORT   Host Mailpit web port (default 8025)
+  LARAVEL_DOCKER_HTTPS_PORT     Host HTTPS port (default 443)
+  LARAVEL_DOCKER_DOMAIN         Override the generated .test domain for HTTPS
+  LARAVEL_DOCKER_NODE           Numeric Node Docker tag (e.g. 24 or 24.11.1)
+  LARAVEL_DOCKER_HEALTH_PATH    Override the application HTTP health route
+  LARAVEL_DOCKER_WAIT          Compose health timeout in seconds (default 120)
+
+Mailpit uses a registered smtp mailer that supports plaintext SMTP with
+MAIL_HOST/MAIL_PORT, MAIL_URL, or SMTP_URL. Otherwise the local mailer logs.
+Generated files live in .laravel-rust-docker/. Run again after configuration changes.
+HELP
+            exit 0
+            ;;
+        --mailpit) mailpit=requested ;;
+        --https) https=yes ;;
+        --hostname=*)
+            https=yes
+            hostname=${1#*=}
+            [[ -n $hostname ]] || fail '--hostname expects a .test hostname.'
+            ;;
+        --wildcard-domains=*)
+            https=yes
+            wildcard_domains=${1#*=}
+            [[ -n $wildcard_domains ]] || fail '--wildcard-domains expects * or a comma-separated list.'
+            ;;
+        *) fail "Unknown argument '$1'. See --help." ;;
+    esac
+    shift
+done
+[[ ${BASH_VERSINFO[0]} -ge 4 ]] || fail 'Bash 4 or newer is required.'
+[[ -f Cargo.toml && -d src && -f package.json ]] ||
+    fail 'Run from the Laravel Rust project root (Cargo.toml, src/, and package.json).'
+command -v docker >/dev/null || fail 'Docker is required.'
+command -v flock >/dev/null || fail 'Install flock (util-linux on Linux, brew install flock on macOS).'
+if command -v sha256sum >/dev/null; then
+    sha256=(sha256sum)
+elif command -v shasum >/dev/null; then
+    sha256=(shasum -a 256)
+else
+    fail 'Install sha256sum or shasum.'
+fi
+docker compose up --help | grep -- '--wait' >/dev/null ||
+    fail 'Install a Docker Compose version that supports up --wait.'
+docker info >/dev/null 2>&1 || fail 'Start Docker or enable Docker Desktop integration in this WSL distribution.'
+
+root=$(pwd -P)
+[[ $root != *','* && $root != *$'\n'* ]] ||
+    fail 'Docker bind mounts require a project path without commas or newlines.'
+managed=.laravel-rust-docker
+[[ ! -L $managed ]] || fail "$managed must be a directory inside the project."
+mkdir -p "$managed"
+[[ ! -L $managed/.installer.lock ]] || fail "$managed/.installer.lock is a symlink."
+exec 9>>"$managed/.installer.lock"
+flock -n 9 || fail 'Another installer is running for this project.'
+stage=$(mktemp -d "$managed/.staging.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+mkdir -p "$stage/build/toolchain"
+
+host_ports=("${LARAVEL_DOCKER_APP_PORT:-8000}" "${LARAVEL_DOCKER_VITE_PORT:-5173}"
+    "${LARAVEL_DOCKER_REVERB_PORT:-8080}" "${LARAVEL_DOCKER_MAILPIT_PORT:-8025}")
+timeout=${LARAVEL_DOCKER_WAIT:-120}
+[[ $timeout =~ ^[1-9][0-9]{0,5}$ ]] || fail 'LARAVEL_DOCKER_WAIT must be a positive integer.'
+project_hash=$(printf '%s' "$root" | "${sha256[@]}")
+project=laravel-rust-${project_hash:0:12}
+project_mount="type=bind,source=$root,target=/project,readonly"
+
+# Use npm's semver implementation so choosing a Node line follows package.json.
+printf 'Checking the project toolchains and development settings…\n'
+node_version=$(docker run --rm -i --mount "$project_mount" -w /project node:22-bookworm-slim \
+    node - "${LARAVEL_DOCKER_NODE:-}" <<'NODE'
+const fs = require('node:fs');
+const path = require('node:path');
+const semver = require(path.resolve(path.dirname(process.execPath), '../lib/node_modules/npm/node_modules/semver'));
+const { engines = {} } = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+const pin = process.argv[2] || ['.node-version', '.nvmrc']
+    .filter(file => fs.existsSync(file))
+    .map(file => fs.readFileSync(file, 'utf8').trim())[0];
+const range = engines.node || '*';
+if (!semver.validRange(range)) throw Error('Invalid package.json engines.node range: ' + range);
+if (pin) {
+    const version = pin.replace(/^v/, '');
+    if (!/^\d+(?:\.\d+){0,2}$/.test(version) || !semver.intersects(range, version)) {
+        throw Error('Node pin ' + pin + ' does not match engines.node ' + range +
+            '. Set LARAVEL_DOCKER_NODE to a compatible numeric Docker tag.');
+    }
+    console.log(version);
+} else {
+    const exact = semver.valid(range.trim());
+    const majors = [22, 24, 26, 20, 25, 23, 21, 18];
+    const major = majors.find(version => semver.satisfies(version + '.999.999', range));
+    const minimum = semver.minVersion(range);
+    const minor = minimum ? minimum.major + '.' + minimum.minor : '';
+    if (exact && /^\d+\.\d+\.\d+$/.test(exact)) {
+        console.log(exact);
+    } else if (major) {
+        console.log(major);
+    } else if (minimum && minimum.major >= 18 && semver.satisfies(minor + '.999', range)) {
+        console.log(minor);
+    } else {
+        throw Error('Set LARAVEL_DOCKER_NODE to an exact release matching engines.node ' + range);
+    }
+}
+NODE
+) || fail 'Could not select the Node toolchain.'
+
+docker run --rm -i --user "$(id -u):$(id -g)" --mount "$project_mount" \
+    --mount "type=bind,source=$root/$stage,target=/out" -w /project python:3.12-slim \
+    python - "$project" "$node_version" "$mailpit" "$(id -u)" "$(id -g)" \
+    "${LARAVEL_DOCKER_HEALTH_PATH:-}" "$https" "${root##*/}" "$hostname" "$wildcard_domains" \
+    "${LARAVEL_DOCKER_HTTPS_PORT:-443}" "${host_ports[@]}" <<'PYTHON'
+import hashlib
+import json
+import re
+import sys
+import tomllib
+from pathlib import Path
+from urllib.parse import quote, unquote
+
+project, node, mailpit_request, uid, gid, health_override, https, app_dir, domain, wildcard_domains, tls_port, *ports = sys.argv[1:]
+https = https == "yes"
+out = Path("/out")
+namespace = ".laravel-rust-docker"
+
+
+def fail(message):
+    sys.exit(f"Laravel Rust Docker: {message}")
+
+
+def note(message):
+    print(f"Laravel Rust Docker: {message}", file=sys.stderr)
+
+
+def read_toml(path):
+    return tomllib.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def dotenv(path):
+    values = {}
+    contents = path.read_text(encoding="utf-8-sig")
+    position = 0
+    assignment = re.compile(r"[ \t]*(?:export[ \t]+)?([\w.]+)[ \t]*=[ \t]*")
+    reference = re.compile(r"(?<!\\)\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
+    while position < len(contents):
+        newline = contents.find("\n", position)
+        end = len(contents) if newline == -1 else newline
+        line = contents[position:end]
+        if not line.strip() or line.lstrip().startswith("#"):
+            position = end + 1
+            continue
+        match = assignment.match(contents, position)
+        if not match:
+            fail(f"Cannot read {path} at line {contents.count(chr(10), 0, position) + 1}.")
+        key = match[1]
+        start = match.end()
+        delimiter = contents[start:start + 1]
+        if delimiter in ("'", '"'):
+            quoted = re.compile(re.escape(delimiter) + r"((?:\\.|[^\\"
+                                + re.escape(delimiter) + r"])*)" + re.escape(delimiter), re.S)
+            value_match = quoted.match(contents, start)
+            if not value_match:
+                fail(f"{path} has an unterminated quoted value for {key}.")
+            value = value_match[1]
+            newline = contents.find("\n", value_match.end())
+            end = len(contents) if newline == -1 else newline
+            remainder = contents[value_match.end():end].strip()
+            if remainder and not remainder.startswith("#"):
+                fail(f"{path} has trailing text after {key}.")
+        else:
+            value = re.split(r"(?:^|\s+)#", contents[start:end], maxsplit=1)[0].rstrip()
+        if delimiter != "'":
+            value = reference.sub(lambda item: values.get(item[1] or item[2], ""), value)
+            value = re.sub(r"\\([\\$\"' nrt])",
+                           lambda item: {"n": "\n", "r": "\r", "t": "\t"}.get(item[1], item[1]),
+                           value)
+        values.setdefault(key, value)
+        position = end + 1
+    return values
+
+
+try:
+    manifest = read_toml("Cargo.toml")
+except (OSError, ValueError) as error:
+    fail(f"Cannot read Cargo.toml ({error}).")
+
+package = manifest.get("package")
+if not package:
+    fail("Cargo.toml must be the application package. Run in the package root.")
+rust = package.get("rust-version")
+if isinstance(rust, dict) and rust.get("workspace"):
+    rust = manifest.get("workspace", {}).get("package", {}).get("rust-version")
+if rust and (not isinstance(rust, str) or not re.fullmatch(r"1\.\d+(?:\.\d+)?", rust)):
+    fail("Set a concrete package.rust-version in Cargo.toml or in the local workspace manifest.")
+toolchains = [name for name in ("rust-toolchain.toml", "rust-toolchain") if Path(name).is_file()]
+if toolchains:
+    # rustup gives the legacy filename priority when both files exist.
+    name = toolchains[-1]
+    (out / "build" / "toolchain" / name).write_bytes(Path(name).read_bytes())
+env_path = Path(".env")
+example_path = Path(".env.example")
+if (env_path.exists() or env_path.is_symlink()) and not env_path.is_file():
+    fail(".env must be a readable file inside the project bind mount.")
+if not env_path.is_file() and not example_path.is_file():
+    fail("Create .env or .env.example with the project's Laravel Rust settings.")
+example = dotenv(example_path) if example_path.is_file() else {}
+env = dotenv(env_path) if env_path.is_file() else example
+
+config_root = Path("src/config")
+sections = {path: path.read_text(encoding="utf-8") for path in config_root.rglob("*.rs")}
+app_path = Path("src/app.rs")
+app_source = app_path.read_text(encoding="utf-8") if app_path.is_file() else ""
+section_types = {
+    "database": "Database", "cache": "Cache", "session": "Session",
+    "queue": "Queue", "redis": "Redis", "broadcasting": "Broadcasting",
+    "reverb": "Reverb", "mail": "Mail",
+}
+stock_db = re.compile(r'\s*let mut database = Database::from_env\(env\);\s*'
+                      r'database\s*\.add_connection\(\s*"postgres",\s*'
+                      r'ConnectionConfig::new\("postgres://postgres@127\.0\.0\.1/laravel"\),?\s*\)'
+                      r'\s*\.apply_env\(env\);\s*database\s*')
+for source_path, source in sections.items():
+    for section, section_type in section_types.items():
+        declaration = re.search(rf'\bfn\s+{section}\b[^{{]*\{{', source)
+        if source_path.stem != section and not declaration:
+            continue
+        if section == "mail":
+            if re.search(r'\b(?:mail|config\.mail)\.default\s*=', source):
+                fail(f"{source_path} hardcodes the mailer. Use Mail::from_env and MAIL_MAILER.")
+            if not re.search(r'\bMail::from_env\s*\(', source):
+                fail(f"Cannot establish the active mailer in {source_path}. Use Mail::from_env.")
+            continue
+        simple = re.search(rf'\bfn\s+{section}\b[^{{]*\{{\s*'
+                           rf'{section_type}::from_env\(env\)\s*\}}', source)
+        if simple:
+            continue
+        if section == "database" and declaration:
+            body = source[declaration.end():].split("}", 1)[0]
+            if stock_db.fullmatch(body):
+                continue
+        fail(f"Cannot infer the {section} settings in {source_path}. "
+             f"Use {section_type}::from_env or the stock database configuration.")
+for section in section_types:
+    if re.search(rf'\.\s*{section}\s*(?:=|\.\s*default\s*=)', app_source):
+        fail(f"src/app.rs overrides the {section} section. Use the matching environment settings.")
+
+drivers = {"postgres": "postgres", "postgresql": "postgres", "mysql": "mysql", "sqlite": "sqlite"}
+database_url = env.get("DATABASE_URL", "")
+scheme = database_url.split(":", 1)[0] if database_url else ""
+connection = env.get("DB_CONNECTION") or drivers.get(scheme, "postgres")
+database = drivers.get(connection)
+if not database or (scheme and drivers.get(scheme) != database):
+    fail("Unsupported or conflicting DB_CONNECTION and DATABASE_URL. "
+         "Choose matching postgres, mysql, or sqlite settings in .env.")
+if any(env.get(key) for key in ("DB_READ_HOSTS", "DB_WRITE_URL")):
+    fail("DB_READ_HOSTS or DB_WRITE_URL configures additional endpoints. "
+         "Clear those settings in the local .env to use a single Compose database.")
+features = {"database-" + database}
+
+choices = {
+    "CACHE_STORE": ("memory", {"memory", "database", "redis", "discard", "failover"}),
+    "SESSION_DRIVER": ("cookie", {"cookie", "file", "database", "redis", "memory"}),
+    "QUEUE_CONNECTION": ("database", {"database", "redis", "sync", "discard"}),
+    "BROADCAST_CONNECTION": ("discard", {"discard", "log", "reverb"}),
+}
+default_queue = env.get("QUEUE_CONNECTION") or "database"
+for key in ("MAIL_QUEUE_CONNECTION", "BROADCAST_QUEUE_CONNECTION", "SMS_QUEUE_CONNECTION",
+            "NOTIFICATION_QUEUE_CONNECTION"):
+    if key.startswith("BROADCAST") and env.get("BROADCAST_CONNECTION") != "reverb":
+        continue
+    if env.get(key):
+        choices[key] = (default_queue, choices["QUEUE_CONNECTION"][1])
+
+selected = {}
+for key, (default, supported) in choices.items():
+    value = env.get(key) or default
+    if value not in supported:
+        fail(f"{key} selects an unsupported driver. Set {key} to one of: "
+             + ", ".join(sorted(supported)) + ".")
+    selected[key] = value
+worker_connections = sorted({
+    value for key, value in selected.items() if key.endswith("QUEUE_CONNECTION") and value in ("database", "redis")
+})
+redis = "redis" in selected.values()
+reverb = selected["BROADCAST_CONNECTION"] == "reverb"
+if redis:
+    features.add("redis")
+    for key in ("REDIS_QUEUE_CONNECTION", "REDIS_CACHE_CONNECTION", "REDIS_CACHE_LOCK_CONNECTION",
+                "SESSION_CONNECTION"):
+        relevant = {
+            "REDIS_QUEUE_CONNECTION": "redis" in [value for name, value in selected.items() if "QUEUE" in name],
+            "REDIS_CACHE_CONNECTION": selected["CACHE_STORE"] == "redis",
+            "REDIS_CACHE_LOCK_CONNECTION": selected["CACHE_STORE"] == "redis",
+            "SESSION_CONNECTION": selected["SESSION_DRIVER"] == "redis",
+        }
+        if relevant[key] and env.get(key) not in (None, "", "default", "cache"):
+            fail(f"{key} selects a custom Redis connection. Use default or cache for local Compose Redis.")
+if reverb:
+    features.add("reverb")
+    for key in ("REVERB_APP_ID", "REVERB_APP_KEY", "REVERB_APP_SECRET"):
+        if not env.get(key):
+            fail(f"BROADCAST_CONNECTION=reverb requires {key} in .env.")
+if selected["SESSION_DRIVER"] == "database" and env.get("SESSION_CONNECTION") not in (None, "", connection):
+    fail("SESSION_CONNECTION selects a separate database. Use the default for the local stack.")
+if selected["CACHE_STORE"] == "database" and env.get("DB_CACHE_CONNECTION") not in (None, "", connection):
+    fail("DB_CACHE_CONNECTION selects a separate database. Use the default for the local stack.")
+for key in ("DB_QUEUE_CONNECTION", "DB_QUEUE_FAILED_CONNECTION"):
+    if env.get(key) not in (None, "", connection):
+        fail(f"{key} selects a separate database. Use the default for the local stack.")
+
+mail_sources = "\n".join(path.read_text(encoding="utf-8") for path in Path("src").rglob("*.rs"))
+smtp_registered = all(re.search(pattern, mail_sources) for pattern in (
+    r'\badd_mailer\s*\(\s*"smtp"', r'\bextend\s*\(\s*"smtp"'))
+smtp_url = bool(re.search(r'"(?:MAIL_URL|SMTP_URL)"', mail_sources))
+smtp_host = all(re.search(r'"' + key + r'"', mail_sources) for key in ("MAIL_HOST", "MAIL_PORT"))
+smtp_compatible = smtp_registered and (smtp_url or smtp_host)
+mailer = env.get("MAIL_MAILER") or "log"
+mailpit = smtp_compatible and (mailer != "log" or mailpit_request == "requested")
+if (mailpit_request == "requested" or mailer != "log") and not mailpit:
+    note("Using the log mailer. Mailpit needs a registered smtp mailer that reads "
+         "MAIL_HOST and MAIL_PORT, MAIL_URL, or SMTP_URL and accepts local plaintext SMTP.")
+
+locks = {"npm": ("npm-shrinkwrap.json", "package-lock.json"),
+         "pnpm": ("pnpm-lock.yaml",), "yarn": ("yarn.lock",), "bun": ("bun.lock", "bun.lockb")}
+package_json = json.loads(Path("package.json").read_text())
+manager_spec = package_json.get("packageManager", "")
+present = {manager: next((name for name in names if Path(name).is_file()), "")
+           for manager, names in locks.items()}
+present = {manager: name for manager, name in present.items() if name}
+manager = manager_spec.split("@", 1)[0] if manager_spec else next(iter(present), "")
+if manager not in ("npm", "pnpm", "yarn") or manager not in present:
+    fail("The frontend needs a matching npm, pnpm, or Yarn lockfile (see package.json packageManager).")
+if not manager_spec and len(present) != 1:
+    fail("Multiple frontend lockfiles exist. Set packageManager in package.json.")
+if manager_spec and not re.fullmatch(r"(npm|pnpm|yarn)@\d+\.\d+\.\d+(?:[-+][\w.+-]+)?", manager_spec):
+    fail("Use an exact packageManager version in package.json.")
+if manager != "npm" and not manager_spec:
+    fail(f"Pin the {manager} version in package.json packageManager so the lockfile is reproducible.")
+vite_configs = [path.name for path in Path().glob("vite.config.*")
+                if path.suffix in (".ts", ".mts", ".cts", ".js", ".mjs", ".cjs")]
+if len(vite_configs) != 1:
+    fail("Expected a single vite.config.{ts,js,mjs,mts,cjs,cts} in the project root.")
+scripts = package_json.get("scripts", {})
+if "dev:vite" in scripts:
+    vite_command = [manager, "run", "dev:vite"]
+    if manager == "npm":
+        vite_command += ["--"]
+elif "vite-plus" in (package_json.get("dependencies", {}) | package_json.get("devDependencies", {})):
+    vite_command = [".bin/vp", "dev"]
+else:
+    vite_command = [".bin/vite"]
+
+for port in [*ports, tls_port]:
+    if not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535:
+        fail("Port overrides must be numbers between 1 and 65535.")
+app_port, vite_port, reverb_port, mail_port = ports
+used_ports = [tls_port] if https else ports[:2] + ([reverb_port] if reverb else [])
+if mailpit:
+    used_ports.append(mail_port)
+if len(set(used_ports)) != len(used_ports):
+    fail("Active host ports must be distinct. See --help for port overrides.")
+
+aliases = []
+wildcard = wildcard_domains == "*"
+if https:
+    directory_slug = re.sub(r"[^a-z0-9]+", "-", app_dir.lower()).strip("-")[:63].rstrip("-")
+    domain = domain or (f"{directory_slug}.test" if directory_slug else "")
+    label_pattern = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    if len(domain) > 246 or not re.fullmatch(rf"(?:{label_pattern}\.)+test", domain):
+        fail("Set --hostname to a valid lowercase .test hostname, such as my-app.test.")
+    if wildcard_domains and not wildcard:
+        for label in dict.fromkeys(wildcard_domains.split(",")):
+            if not re.fullmatch(label_pattern, label) or len(label) + len(domain) + 1 > 253:
+                fail("--wildcard-domains expects * or comma-separated lowercase DNS labels, such as app,dev,www.")
+            if label in ("vite", "reverb"):
+                fail("The vite and reverb subdomains are reserved for the development services.")
+            aliases.append(f"{label}.{domain}")
+    # The browser connects to the published port; Caddy listens on 443 in the container.
+    suffix = "" if tls_port == "443" else ":" + tls_port
+    app_url = f"https://{domain}{suffix}"
+    vite_host, reverb_host = f"vite.{domain}", f"reverb.{domain}"
+    vite_url = f"https://{vite_host}{suffix}"
+    reverb_url = f"wss://{reverb_host}{suffix}"
+else:
+    app_url = f"http://localhost:{app_port}"
+    vite_host = reverb_host = "localhost"
+    vite_url = f"http://localhost:{vite_port}"
+    reverb_url = f"ws://localhost:{reverb_port}"
+
+overrides = {
+    "APP_ENV": "local", "APP_URL": app_url, "INERTIA_SSR": "false",
+    "LOG_CHANNEL": "stderr", "DB_CONNECTION": connection, "MAIL_MAILER": "smtp" if mailpit else "log",
+    "DOCKER_VITE_ORIGIN": vite_url, "DOCKER_VITE_HOST": vite_host,
+    "DOCKER_VITE_PORT": tls_port if https else vite_port,
+    "DOCKER_APP_HOSTS": " ".join([domain, *aliases] if https else ["localhost", "127.0.0.1"]),
+    "DOCKER_WILDCARD_DOMAIN": domain if wildcard else "",
+}
+services = {}
+volumes = {"cache": {}, "node-modules": {}}
+
+
+def keep_volume(name):
+    # Retain names from previous installer versions and protect data from Compose teardown.
+    volumes[name] = {"name": f"{project}_{name}", "external": True}
+
+
+published = lambda port, target: [f"127.0.0.1:{port}:{target}"]
+health = lambda command: {"test": command, "interval": "2s", "timeout": "3s", "retries": 25}
+if database == "postgres":
+    overrides["DATABASE_URL"] = "postgres://laravel:laravel@postgres:5432/laravel"
+    services["postgres"] = {
+        "image": "postgres:16-alpine",
+        "environment": {"POSTGRES_USER": "laravel", "POSTGRES_PASSWORD": "laravel", "POSTGRES_DB": "laravel"},
+        "volumes": ["postgres-data:/var/lib/postgresql/data"],
+        "healthcheck": health(["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "laravel", "-d", "laravel"]),
+    }
+    keep_volume("postgres-data")
+elif database == "mysql":
+    overrides["DATABASE_URL"] = "mysql://laravel:laravel@mysql:3306/laravel"
+    services["mysql"] = {
+        "image": "mysql:8.4",
+        "environment": {"MYSQL_DATABASE": "laravel", "MYSQL_USER": "laravel",
+                        "MYSQL_PASSWORD": "laravel", "MYSQL_ROOT_PASSWORD": "docker-local-root"},
+        "volumes": ["mysql-data:/var/lib/mysql"],
+        "healthcheck": health(["CMD", "mysql", "-h", "127.0.0.1", "-ularavel", "-plaravel",
+                               "laravel", "-e", "SELECT 1"]),
+    }
+    keep_volume("mysql-data")
+else:
+    sqlite_path = unquote(database_url.removeprefix("sqlite:").removeprefix("//").split("?", 1)[0])
+    if sqlite_path in ("", ":memory:"):
+        sqlite_path = namespace + "/data/database.sqlite"
+    path = Path(sqlite_path)
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    try:
+        path.resolve().relative_to(Path.cwd())
+        sqlite_path = str(path.relative_to(Path.cwd()))
+    except ValueError:
+        fail("SQLite DATABASE_URL must name a file inside the project. Use a project-relative path.")
+    overrides["DATABASE_URL"] = "sqlite://" + quote(sqlite_path) + "?mode=rwc"
+    overrides["DOCKER_SQLITE_PARENT"] = str(Path(sqlite_path).parent)
+
+if redis:
+    overrides["REDIS_URL"] = "redis://redis:6379"
+    services["redis"] = {
+        "image": "valkey/valkey:8-alpine",
+        "command": ["valkey-server", "--appendonly", "yes"],
+        "volumes": ["redis-data:/data"],
+        "healthcheck": health(["CMD", "valkey-cli", "ping"]),
+    }
+    keep_volume("redis-data")
+
+if reverb:
+    overrides.update({"REVERB_HOST": "reverb", "REVERB_PORT": "8080", "REVERB_SCHEME": "http",
+                      "REVERB_SERVER_HOST": "0.0.0.0", "REVERB_SERVER_PORT": "8080",
+                      "REVERB_SERVER_TLS_CERT": "", "REVERB_SERVER_TLS_KEY": "", "REVERB_SERVER_PATH": "",
+                      "VITE_REVERB_HOST": reverb_host, "VITE_REVERB_PORT": tls_port if https else reverb_port,
+                      "VITE_REVERB_PATH": "", "VITE_REVERB_SCHEME": "https" if https else "http"})
+    vite_key = env["REVERB_APP_KEY"]
+    overrides["VITE_REVERB_APP_KEY"] = vite_key
+
+if mailpit:
+    overrides.update({"MAIL_HOST": "mailpit", "MAIL_PORT": "1025", "MAIL_URL": "smtp://mailpit:1025",
+                      "SMTP_URL": "smtp://mailpit:1025", "MAIL_ENCRYPTION": "", "MAIL_SCHEME": "smtp",
+                      "MAIL_USERNAME": "", "MAIL_PASSWORD": "", "MAIL_TLS": "false"})
+    services["mailpit"] = {
+        "image": "axllent/mailpit:v1.28.3",
+        "ports": published(mail_port, 8025),
+        "environment": {"MP_DATABASE": "/data/mailpit.db"},
+        "volumes": ["mailpit-data:/data"],
+        "healthcheck": health(["CMD", "/mailpit", "readyz"]),
+    }
+    keep_volume("mailpit-data")
+support_services = list(services)
+common = {
+    "image": project + "-dev:local",
+    "init": True,
+    "entrypoint": ["bash", "/workspace/" + namespace + "/dev.sh"],
+    "environment": {key: value.replace("$", "$$") for key, value in overrides.items()},
+    "volumes": ["..:/workspace", "cache:/cache", "node-modules:/workspace/node_modules"],
+}
+if not env.get("APP_KEY"):
+    common["env_file"] = ["./app-key.env"]
+services["init"] = common | {"profiles": ["tools"], "command": ["prepare"]}
+health_route = re.search(r'\.health\(\s*"([^"]+)"\s*\)', app_source)
+app_health_path = health_override or (health_route[1] if health_route else "/")
+if not re.fullmatch(r"/[A-Za-z0-9/_~.-]*", app_health_path):
+    fail("LARAVEL_DOCKER_HEALTH_PATH must be a simple relative HTTP path.")
+services["app"] = common | {
+    "build": {"context": "build", "args": {"RUST_IMAGE": "rust:" + (rust + "-" if rust else "") + "bookworm",
+                                         "NODE_IMAGE": f"node:{node}-bookworm-slim", "DEV_UID": uid, "DEV_GID": gid}},
+    "command": ["app"], "ports": [] if https else published(app_port, 8000),
+    "healthcheck": health(["CMD", "curl", "-fsS", f"http://127.0.0.1:8000{app_health_path}"]),
+    "depends_on": {service: {"condition": "service_healthy"} for service in support_services},
+}
+worker_services = []
+for worker_connection in worker_connections:
+    worker_name = "worker" if worker_connection == default_queue else "worker-" + worker_connection
+    worker_services.append(worker_name)
+    services[worker_name] = common | {
+        "command": ["worker", worker_connection],
+        "depends_on": {"app": {"condition": "service_healthy"}},
+        "healthcheck": health(["CMD", "pgrep", "-f",
+                               f"^/cache/target/debug/[^ ]+ queue:work {worker_connection}$"]),
+    }
+services["vite"] = common | {"command": ["vite"], "ports": [] if https else published(vite_port, 5173),
+                            "healthcheck": health(["CMD", "curl", "-fsS", "http://127.0.0.1:5173/@vite/client"])}
+if reverb:
+    services["reverb"] = common | {
+        "command": ["reverb"], "ports": [] if https else published(reverb_port, 8080),
+        "healthcheck": health(["CMD", "bash", "-c", "echo > /dev/tcp/127.0.0.1/8080"]),
+    }
+    services["app"]["depends_on"]["reverb"] = {"condition": "service_healthy"}
+
+domain_names = []
+if https:
+    routes = {domain: "app:8000", vite_host: "vite:5173"}
+    if reverb:
+        routes[reverb_host] = "reverb:8080"
+    routes.update({alias: "app:8000" for alias in aliases})
+    domain_names = list(routes)
+    if wildcard:
+        routes["*." + domain] = "app:8000"
+    caddyfile = "{\n    local_certs\n    skip_install_trust\n    auto_https disable_redirects\n}\n"
+    for hostname, upstream in routes.items():
+        caddyfile += f"\nhttps://{hostname} {{\n    reverse_proxy {upstream}\n}}\n"
+    (out / "Caddyfile").write_text(caddyfile)
+    services["proxy"] = {
+        "image": "caddy:2.10-alpine",
+        "ports": published(tls_port, 443),
+        "volumes": ["./Caddyfile:/etc/caddy/Caddyfile:ro", "https-data:/data"],
+        "networks": {"default": {"aliases": domain_names}},
+        "labels": {"dev.zpmpackages.caddyfile": hashlib.sha256(caddyfile.encode()).hexdigest()},
+        "healthcheck": health(["CMD", "wget", "-q", "--no-check-certificate", "-O", "/dev/null",
+                               f"https://{domain}{app_health_path}"]),
+        "depends_on": {upstream.split(":", 1)[0]: {"condition": "service_healthy"}
+                       for upstream in routes.values()},
+    }
+    keep_volume("https-data")
+
+(out / "compose.yaml").write_text(json.dumps({"name": project, "services": services, "volumes": volumes}, indent=2) + "\n")
+(out / "frontend.json").write_text(json.dumps({
+    "manager": manager, "managerSpec": manager_spec, "lock": present[manager], "command": vite_command,
+}, indent=2) + "\n")
+(out / "required-features").write_text("".join(feature + "\n" for feature in sorted(features)))
+(out / "vite.config.mjs").write_text(
+    "import projectConfig from '../" + vite_configs[0] + "';\n" + """
+export default async (context) => {
+    const config = await (typeof projectConfig === 'function' ? projectConfig(context) : projectConfig);
+    const server = config.server ?? {};
+    const origin = process.env.DOCKER_VITE_ORIGIN;
+    const host = process.env.DOCKER_VITE_HOST;
+    const appUrl = new URL(process.env.APP_URL);
+    const allowed = process.env.DOCKER_APP_HOSTS.split(' ').map((hostname) => {
+        const alias = new URL(appUrl);
+        alias.hostname = hostname;
+        return alias.origin;
+    });
+    const wildcard = process.env.DOCKER_WILDCARD_DOMAIN;
+    if (wildcard) {
+        const domainPattern = wildcard.replaceAll('.', '[.]');
+        const port = appUrl.port ? ':' + appUrl.port : '';
+        allowed.push(new RegExp('^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?[.]' + domainPattern + port + '$', 'i'));
+    }
+    const allowedHosts = host === 'localhost' || server.allowedHosts === true
+        ? server.allowedHosts : [...(server.allowedHosts ?? []), host];
+    return {
+        ...config,
+        server: {
+            ...server,
+            host: '0.0.0.0',
+            port: 5173,
+            strictPort: true,
+            origin,
+            allowedHosts,
+            cors: { ...server.cors, origin: allowed },
+            hmr: {
+                ...server.hmr, host, protocol: origin.startsWith('https:') ? 'wss' : 'ws',
+                clientPort: Number(process.env.DOCKER_VITE_PORT),
+            },
+            watch: { ...server.watch, usePolling: true },
+        },
+    };
+};
+""")
+(out / "plan").write_text("\n".join([
+    database, "yes" if not env.get("APP_KEY") else "no", "yes" if reverb else "no",
+    "yes" if mailpit else "no", " ".join(worker_services), app_url, vite_url, reverb_url,
+    " ".join(domain_names), domain if wildcard else "",
+    " ".join(volume["name"] for volume in volumes.values() if volume.get("external")), *support_services,
+]) + "\n")
+PYTHON
+
+cat > "$stage/build/Dockerfile" <<'DOCKERFILE'
+ARG NODE_IMAGE=node:22-bookworm-slim
+ARG RUST_IMAGE=rust:bookworm
+FROM ${NODE_IMAGE} AS node
+FROM ${RUST_IMAGE}
+COPY --from=node /usr/local/ /usr/local/
+COPY toolchain/ /toolchain/
+RUN cd /toolchain && rustup show >/dev/null
+ARG DEV_UID
+ARG DEV_GID
+RUN mkdir -p /cache/home /cache/cargo /cache/target /workspace/node_modules \
+    && chown -R "${DEV_UID}:${DEV_GID}" /cache /workspace \
+    && chmod -R a+rX /usr/local/rustup
+ENV HOME=/cache/home CARGO_HOME=/cache/cargo CARGO_TARGET_DIR=/cache/target \
+    CARGO_BUILD_BUILD_DIR=/cache/target/build CARGO_BUILD_JOBS=6
+WORKDIR /workspace
+USER ${DEV_UID}:${DEV_GID}
+DOCKERFILE
+cat > "$stage/build/.dockerignore" <<'IGNORE'
+**
+!Dockerfile
+!toolchain/
+!toolchain/**
+IGNORE
+cat > "$stage/.gitignore" <<'IGNORE'
+*
+IGNORE
+cat > "$stage/dev.sh" <<'DEV'
+#!/usr/bin/env bash
+set -euo pipefail
+directory=.laravel-rust-docker
+case "$1" in
+    prepare)
+        if [[ -n ${DOCKER_SQLITE_PARENT:-} ]]; then mkdir -p -- "$DOCKER_SQLITE_PARENT"; fi
+        rustc --version
+        node --version
+        cargo_args=()
+        [[ ! -f Cargo.lock ]] || cargo_args+=(--locked)
+        python3 "$directory/dev.py" install &
+        frontend_pid=$!
+        trap 'kill "$frontend_pid" 2>/dev/null || true' EXIT
+        cargo tree --edges normal --depth 1 --prefix none --format '{p}|{f}' "${cargo_args[@]}" |
+            python3 "$directory/dev.py" features
+        cargo build --locked
+        wait "$frontend_pid"
+        ;;
+    key) exec cargo run --locked --quiet -- --no-interaction key:generate --show ;;
+    app) exec python3 "$directory/dev.py" watch serve --host=0.0.0.0 --port=8000 ;;
+    worker) exec python3 "$directory/dev.py" watch queue:work "$2" ;;
+    vite) exec python3 "$directory/dev.py" vite ;;
+    reverb) exec python3 "$directory/dev.py" watch reverb:start ;;
+esac
+DEV
+cat > "$stage/dev.py" <<'DEV'
+import hashlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+directory = Path(__file__).parent
+
+
+def features():
+    framework = [line.rstrip().split("|", 1) for line in sys.stdin if line.startswith("laravel-rust v")]
+    if len(framework) != 1:
+        sys.exit("Expected one laravel-rust application dependency in Cargo.toml.")
+    version, features = framework[0]
+    available = set(features.split(","))
+    needed = set((directory / "required-features").read_text().split())
+    if needed - available:
+        sys.exit("Enable these laravel-rust Cargo features for the active settings: "
+                 + ", ".join(sorted(needed - available))
+                 + ". Update Cargo.toml (and Cargo.lock if present), then rerun.")
+    print(version.replace("laravel-rust v", "Laravel Rust ", 1) + " with " + ", ".join(sorted(needed)))
+
+
+def frontend(action):
+    config = json.loads((directory / "frontend.json").read_text())
+    manager, spec = config["manager"], config["managerSpec"]
+    if manager == "npm":
+        runner = ["npx", "--yes", "--package", spec, "npm"] if spec else ["npm"]
+        install = ["ci", "--no-audit", "--no-fund"]
+    else:
+        runner = ["npx", "--yes", "--package", "corepack", "corepack", manager]
+        install = ["install", "--frozen-lockfile"] if manager == "pnpm" or spec.startswith("yarn@1.") else [
+            "install", "--immutable"
+        ]
+
+    def execute(command):
+        os.execvp(command[0], command)
+
+    if action == "vite":
+        command = config["command"]
+        if command[0] == manager:
+            command = runner + command[1:]
+        elif manager == "yarn":
+            command = runner + ["run", Path(command[0]).name] + command[1:]
+        elif manager == "pnpm":
+            command = runner + ["exec", Path(command[0]).name] + command[1:]
+        else:
+            command[0] = "./node_modules/" + command[0]
+        execute(command + ["--config", str(directory / "vite.config.mjs")])
+
+    check = """
+        const path = require('node:path');
+        const semver = require(path.resolve(path.dirname(process.execPath),
+            '../lib/node_modules/npm/node_modules/semver'));
+        const range = require('./package.json').engines?.node;
+        if (range && !semver.satisfies(process.version, range)) {
+            console.error(`Node ${process.version} does not satisfy engines.node ${range}. Set LARAVEL_DOCKER_NODE.`);
+            process.exit(1);
+        }
+    """
+    subprocess.run(["node", "-e", check], check=True)
+    digest = hashlib.sha256(subprocess.check_output(["node", "--version"]))
+    for name in ("package.json", config["lock"], ".npmrc", ".yarnrc.yml", "pnpm-workspace.yaml"):
+        path = Path(name)
+        if path.is_file():
+            digest.update(path.read_bytes())
+    marker = Path("node_modules/.laravel-rust-docker-install")
+    if marker.is_file() and marker.read_text() == digest.hexdigest():
+        return
+    marker.unlink(missing_ok=True)
+    subprocess.run(runner + install, stdin=subprocess.DEVNULL, check=True)
+    marker.write_text(digest.hexdigest())
+
+
+def watch(arguments):
+    paths = [Path(name) for name in ("src", "database/migrations", "database/schema",
+                                     "resources/views", "Cargo.toml", "Cargo.lock", "build.rs", ".env")]
+
+    def snapshot():
+        return {str(file): file.stat().st_mtime_ns for path in paths
+                for file in (path.rglob("*") if path.is_dir() else [path])
+                if file.is_file()}
+
+    def stop(signum, frame):
+        raise SystemExit(128 + signum)
+
+    def terminate(process):
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, stop)
+    while True:
+        try:
+            old = snapshot()
+        except FileNotFoundError:
+            continue
+        process = subprocess.Popen(["cargo", "run", "--locked", "--quiet", "--", *arguments],
+                                   start_new_session=True)
+        try:
+            # Keep watching after the command exits so an edit can repair a compilation failure.
+            while True:
+                time.sleep(0.5)
+                process.poll()
+                try:
+                    if snapshot() != old:
+                        break
+                except FileNotFoundError:
+                    continue
+        finally:
+            terminate(process)
+
+
+match sys.argv[1]:
+    case "features":
+        features()
+    case "install" | "vite":
+        frontend(sys.argv[1])
+    case "watch":
+        watch(sys.argv[2:])
+DEV
+
+# Detect edits before replacing managed templates; never overwrite a file we don't own.
+checked_files=(.gitignore build/.dockerignore build/Dockerfile compose.yaml dev.sh dev.py
+    frontend.json required-features vite.config.mjs build/toolchain/.keep)
+if [[ -f $stage/Caddyfile ]]; then checked_files+=(Caddyfile); fi
+: > "$stage/build/toolchain/.keep"
+for toolchain in rust-toolchain rust-toolchain.toml; do
+    if [[ -f $stage/build/toolchain/$toolchain ]]; then
+        checked_files+=("build/toolchain/$toolchain")
+    fi
+done
+safe_parent() {
+    local current=$1
+    while [[ $current != "$managed" ]]; do
+        [[ ! -L $current ]] || fail "$current is a symlink. Move it before running the installer."
+        current=$(dirname -- "$current")
+    done
+}
+checksum() { "${sha256[@]}" < "$1" | cut -d ' ' -f 1; }
+index_file=$managed/.installer-checksums
+[[ ! -L $index_file ]] || fail "$index_file is a symlink."
+declare -A known=() pending=()
+if [[ -f $index_file ]]; then
+    while read -r digest name next; do
+        [[ -n $name ]] || fail "$index_file contains an invalid record."
+        known["$name"]=$digest
+        pending["$name"]=$next
+    done < "$index_file"
+fi
+for file in "${checked_files[@]}" "${!known[@]}"; do
+    [[ $file =~ ^([a-zA-Z0-9_.-]+/)*[a-zA-Z0-9_.-]+$ && /$file/ != *'/../'* && /$file/ != *'/./'* ]] ||
+        fail "$index_file has an invalid path."
+    destination=$managed/$file
+    safe_parent "$destination"
+    if [[ -e $destination ]]; then
+        [[ -f $destination ]] || fail "$destination must be a regular file."
+        digest=$(checksum "$destination")
+        [[ $digest == "${known[$file]:-}" || $digest == "${pending[$file]:-}" ]] ||
+            fail "$destination has local changes or was created outside the installer. Move it to keep it."
+    fi
+done
+
+: > "$stage/checksums"
+: > "$stage/pending"
+for file in "${checked_files[@]}"; do
+    previous=-
+    if [[ -f $managed/$file ]]; then previous=$(checksum "$managed/$file"); fi
+    digest=$(checksum "$stage/$file")
+    printf '%s %s\n' "$digest" "$file" >> "$stage/checksums"
+    printf '%s %s %s\n' "$previous" "$file" "$digest" >> "$stage/pending"
+done
+obsolete=()
+for file in "${!known[@]}"; do
+    if [[ -f $managed/$file && ! -f $stage/$file ]]; then
+        obsolete+=("$file")
+        printf '%s %s -\n' "$(checksum "$managed/$file")" "$file" >> "$stage/pending"
+    fi
+done
+# Record both versions before replacing files so a retry can resume an interrupted write.
+mv -f -- "$stage/pending" "$index_file"
+for file in "${checked_files[@]}"; do
+    mkdir -p -- "$(dirname -- "$managed/$file")"
+    mv -f -- "$stage/$file" "$managed/$file"
+done
+for file in "${obsolete[@]}"; do rm -f -- "$managed/$file"; done
+mv -f -- "$stage/checksums" "$index_file"
+
+if [[ ! -e .env && ! -L .env ]]; then
+    (umask 077; set -o noclobber; cat .env.example > .env)
+fi
+mapfile -t plan < "$stage/plan"
+database=${plan[0]}
+needs_key=${plan[1]}
+reverb=${plan[2]}
+mailpit=${plan[3]}
+read -r -a workers <<< "${plan[4]}"
+app_url=${plan[5]}
+vite_url=${plan[6]}
+reverb_url=${plan[7]}
+domain_names=${plan[8]}
+wildcard_domain=${plan[9]}
+read -r -a data_volumes <<< "${plan[10]}"
+services=("${plan[@]:11}")
+key_file=$managed/app-key.env
+if [[ $needs_key == yes ]]; then
+    [[ ! -L $key_file ]] || fail "$key_file is a symlink."
+    if [[ ! -e $key_file ]]; then
+        (umask 077; set -o noclobber; : > "$key_file")
+    fi
+    [[ -f $key_file ]] || fail "$key_file must be a regular file."
+fi
+
+compose=(docker compose --env-file /dev/null -p "$project" -f "$managed/compose.yaml")
+"${compose[@]}" config --quiet
+for volume in "${data_volumes[@]}"; do
+    docker volume create "$volume" >/dev/null
+done
+printf 'Building the development image and preparing %s…\n' "$database"
+"${compose[@]}" build app </dev/null
+"${compose[@]}" run --rm --no-deps -T init prepare </dev/null
+
+if [[ $needs_key == yes && ! -s $key_file ]]; then
+    key=$("${compose[@]}" run --rm --no-deps -T init key </dev/null)
+    [[ $key =~ ^base64:[a-zA-Z0-9+/]+={0,2}$ ]] || fail 'key:generate did not return an application key.'
+    (umask 077; printf 'APP_KEY=%s\n' "$key" > "$stage/app-key.env")
+    mv -f -- "$stage/app-key.env" "$key_file"
+    unset key
+fi
+if (("${#services[@]}")); then
+    "${compose[@]}" up -d --wait --wait-timeout "$timeout" "${services[@]}" </dev/null
+fi
+services+=(app vite "${workers[@]}")
+[[ $reverb != yes ]] || services+=(reverb)
+[[ $https != yes ]] || services+=(proxy)
+if ! "${compose[@]}" up -d --wait --wait-timeout "$timeout" --remove-orphans "${services[@]}" </dev/null; then
+    "${compose[@]}" ps
+    printf 'Inspect logs with:'
+    printf ' %q' "${compose[@]}" logs --tail=100
+    printf '\n'
+    exit 1
+fi
+printf '\nApp      %s\nVite     %s\n' "$app_url" "$vite_url"
+if [[ $reverb == yes ]]; then printf 'Reverb   %s\n' "$reverb_url"; fi
+if [[ $https == yes ]]; then
+    ca_file=$managed/local-ca.crt
+    "${compose[@]}" exec -T proxy cat /data/caddy/pki/authorities/local/root.crt </dev/null > "$stage/root.crt"
+    [[ ! -L $ca_file ]] || fail "$ca_file is a symlink."
+    if [[ ! -e $ca_file ]]; then
+        (set -o noclobber; cat "$stage/root.crt" > "$ca_file")
+    elif ! cmp -s "$stage/root.crt" "$ca_file"; then
+        fail "The local CA changed. Move $ca_file aside, rerun, and trust the new certificate."
+    fi
+    printf '\nAdd this line to the hosts file on the machine running your browser\n'
+    printf '127.0.0.1 %s\n' "$domain_names"
+    if [[ -n $wildcard_domain ]]; then
+        printf 'Map *.%s to 127.0.0.1 in local DNS, or add each subdomain to your hosts file.\n' "$wildcard_domain"
+    fi
+    printf 'Import this local root certificate into that machine’s trust store\n%s/%s\n' "$root" "$ca_file"
+fi
+if [[ $mailpit == yes ]]; then printf 'Mailpit  http://localhost:%s\n' "${host_ports[3]}"; fi
+printf 'Follow logs with:'
+printf ' %q' "${compose[@]}" logs -f
+printf '\n'
+}
+
+main "$@"
