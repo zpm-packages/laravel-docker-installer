@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 ZPM Packages. Released under the MIT License.
+# Laracker system launcher.
 set -euo pipefail
 
 fail() {
@@ -11,8 +12,10 @@ usage() {
     cat <<'HELP'
 Usage: laravel-docker-installer [--rust | --go] [options] [app-name]
        laravel-docker-installer --existing [options]
+       laravel-docker-installer --install
        laravel-docker-installer --shell
 
+--install installs laracker in /usr/local/bin for all users.
 --shell prints the Bash function for laracker.
 
 Creates a Laravel app and starts its Docker stack. The default app name is my-app.
@@ -22,6 +25,7 @@ Creates a Laravel app and starts its Docker stack. The default app name is my-ap
 --vue or --svelte selects the frontend. React is the default.
 --https enables local HTTPS (default).
 --http uses localhost over HTTP.
+--no-host-setup prints the HTTPS setup instructions for a separate browser host.
 --mailpit requests Mailpit for a compatible SMTP mailer.
 --hostname=my-app.test sets the local hostname and enables HTTPS.
 --wildcard-domains=app,dev,www adds specific subdomains and enables HTTPS.
@@ -46,6 +50,120 @@ MAIL_HOST/MAIL_PORT, MAIL_URL, or SMTP_URL. Otherwise the local mailer logs.
 Generated files live in .laravel-rust-docker/. Run again after configuration changes.
 HELP
 }
+
+as_admin() {
+    if (( EUID == 0 )); then
+        "$@"
+    elif command -v sudo >/dev/null; then
+        sudo -- "$@"
+    else
+        printf 'Administrator access requires sudo.\n' >&2
+        return 1
+    fi
+}
+
+install_command() {
+    local installer=${BASH_SOURCE[0]:-} destination=/usr/local/bin/laracker
+    [[ -f $installer ]] || fail 'Save the installer to a file before running --install.'
+    as_admin /bin/bash -ec '
+        destination=$1
+        mkdir -p /usr/local/bin
+        if [[ -L $destination ]] || { [[ -e $destination ]] &&
+            { [[ ! -f $destination ]] || ! grep -Fxq "# Laracker system launcher." "$destination"; }; }; then
+            printf "Move the existing %s before installing laracker.\n" "$destination" >&2
+            exit 1
+        fi
+        staged=$(mktemp /usr/local/bin/.laracker.XXXXXXXX)
+        trap '\''rm -f -- "$staged"'\'' EXIT
+        cat > "$staged"
+        /bin/bash -n "$staged"
+        chmod 0755 "$staged"
+        mv -f -- "$staged" "$destination"
+    ' laracker-install "$destination" < "$installer"
+    printf 'Installed %s\n' "$destination"
+}
+
+configure_local_https() (
+    local project=$1 domains=$2 temporary updated_hosts anchor platform refresh=no
+    PATH=/usr/sbin:/usr/bin:/sbin:/bin:/opt/homebrew/bin:/usr/local/bin
+    export PATH
+
+    umask 077
+    temporary=$(mktemp -d /tmp/laracker.XXXXXXXX) || exit
+    trap 'rm -rf -- "$temporary"' EXIT
+    # Read only the public certificate provided on stdin by the project owner.
+    openssl x509 -out "$temporary/root.crt" || exit
+
+    platform=$(uname -s)
+    case "$platform" in
+        Linux)
+            if command -v update-ca-trust >/dev/null && [[ -d /etc/pki/ca-trust/source/anchors ]]; then
+                anchor=/etc/pki/ca-trust/source/anchors/$project.crt
+            elif command -v update-ca-certificates >/dev/null && [[ -d /usr/local/share/ca-certificates ]]; then
+                anchor=/usr/local/share/ca-certificates/$project.crt
+            else
+                printf 'No supported system certificate store was found.\n' >&2
+                exit 1
+            fi
+            ;;
+        Darwin) ;;
+        *) exit 1 ;;
+    esac
+
+    # Lock the host-wide changes across concurrently installed projects.
+    exec 8>>/etc/.laracker-host-setup.lock || exit
+    flock 8 || exit
+    [[ -f /etc/hosts ]] || exit 1
+    updated_hosts=$temporary/hosts
+    awk -v names="$domains" -v marker="# laracker:$project" '
+        BEGIN { split(names, requested); for (i in requested) nameset[requested[i]] = 1 }
+        substr($0, length($0) - length(marker) + 1) == marker {
+            if (!seen++) print "127.0.0.1 " names " " marker
+            next
+        }
+        {
+            entry = $0
+            sub(/#.*/, "", entry)
+            count = split(entry, fields)
+            for (i = 2; i <= count; i++) {
+                if (tolower(fields[i]) in nameset && fields[1] != "127.0.0.1") {
+                    printf "Resolve the existing /etc/hosts entry for %s (%s).\n", fields[i], fields[1] > "/dev/stderr"
+                    conflict = 1
+                }
+            }
+            print
+        }
+        END {
+            if (conflict) exit 1
+            if (!seen) print "127.0.0.1 " names " " marker
+        }
+    ' /etc/hosts > "$updated_hosts" || exit
+
+    if [[ $platform == Darwin ]]; then
+        if ! security verify-cert -c "$temporary/root.crt" -p basic >/dev/null 2>&1; then
+            security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain \
+                "$temporary/root.crt" || exit
+        fi
+    else
+        if ! cmp -s "$temporary/root.crt" "$anchor"; then
+            install -m 0644 "$temporary/root.crt" "$anchor" || exit
+            refresh=yes
+        fi
+        if [[ $refresh == yes ]] || ! openssl verify "$temporary/root.crt" >/dev/null 2>&1; then
+            if [[ $anchor == /etc/pki/* ]]; then
+                update-ca-trust extract || exit
+            else
+                update-ca-certificates || exit
+            fi
+            openssl verify "$temporary/root.crt" >/dev/null || exit
+        fi
+    fi
+
+    # Keep the original inode, permissions, and any platform-specific file labels.
+    if ! cmp -s "$updated_hosts" /etc/hosts; then
+        cat "$updated_hosts" > /etc/hosts || exit
+    fi
+)
 
 shell_bindings() {
     cat <<'BASH'
@@ -142,11 +260,16 @@ install_project_shell() (
 
 main() {
     local name=my-app name_set=no frontend=react existing=no mailpit_request=auto framework= detected
-    local https=yes https_requested=no http_requested=no
+    local https=yes https_requested=no http_requested=no host_setup=yes
     local hostname=${LARAVEL_DOCKER_DOMAIN:-} wildcard_domains= argument
     for argument in "$@"; do
         case "$argument" in
             -h|--help) usage; return ;;
+            --install)
+                [[ $# -eq 1 ]] || fail '--install does not accept other arguments.'
+                install_command
+                return
+                ;;
             --shell)
                 [[ $# -eq 1 ]] || fail '--shell does not accept other arguments.'
                 shell_bindings
@@ -168,6 +291,7 @@ main() {
             --mailpit) mailpit_request=requested ;;
             --http) http_requested=yes ;;
             --https) https_requested=yes ;;
+            --no-host-setup) host_setup=no ;;
             --hostname=*)
                 https_requested=yes
                 hostname=${argument#*=}
@@ -1845,12 +1969,25 @@ if [[ $https == yes ]]; then
     elif ! cmp -s "$stage/root.crt" "$ca_file"; then
         fail "The local CA changed. Move $ca_file aside, rerun, and trust the new certificate."
     fi
-    printf '\nAdd this line to the hosts file on the machine running your browser\n'
-    printf '127.0.0.1 %s\n' "$domain_names"
+    host_configured=no
+    if [[ $host_setup == yes && -z ${WSL_DISTRO_NAME:-} ]] &&
+        ! grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
+        if as_admin /bin/bash -c "$(declare -f configure_local_https)"$'\n''configure_local_https "$@"' \
+            laracker-host-setup "$project" "$domain_names" < "$stage/root.crt"; then
+            host_configured=yes
+            printf '\nConfigured local HTTPS in /etc/hosts and the system trust store.\n'
+        else
+            printf '\nAutomatic HTTPS host setup failed. See the manual setup below.\n' >&2
+        fi
+    fi
+    if [[ $host_configured == no ]]; then
+        printf '\nAdd this line to the hosts file on the machine running your browser\n'
+        printf '127.0.0.1 %s\n' "$domain_names"
+        printf 'Import this local root certificate into that machine’s trust store\n%s/%s\n' "$root" "$ca_file"
+    fi
     if [[ -n $wildcard_domain ]]; then
         printf 'Map *.%s to 127.0.0.1 in local DNS, or add each subdomain to your hosts file.\n' "$wildcard_domain"
     fi
-    printf 'Import this local root certificate into that machine’s trust store\n%s/%s\n' "$root" "$ca_file"
 fi
 if [[ $mailpit == yes ]]; then printf 'Mailpit  http://localhost:%s\n' "$mail_port"; fi
 printf 'Project commands  %q\n' "$root/$managed/project.sh"
