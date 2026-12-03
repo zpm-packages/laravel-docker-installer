@@ -6,12 +6,6 @@ Paste this line into Bash to bind `laracker`. To keep it, add the line to `~/.ba
 laracker() (set -o pipefail; curl -fsSL https://raw.githubusercontent.com/zpm-packages/laravel-docker-installer/main/laravel-docker-installer.sh | bash -s -- "$@")
 ```
 
-To also use the full command name, add this line after the `laracker` binding.
-
-```bash
-laravel-docker-installer() { laracker "$@"; }
-```
-
 ## Create and start an app
 
 Run from the directory where you want the new app.
