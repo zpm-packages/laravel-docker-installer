@@ -203,7 +203,9 @@ configure_chromium_trust() {
         fi
     done
     if [[ $manual == yes ]]; then
-        printf 'If Chromium reports a certificate error, import %s in its certificate manager (chrome://settings/certificates).\n' "$certificate"
+        printf 'If Chromium reports a certificate error, import %s in its certificate manager (chrome://settings/certificates), then restart Chromium.\n' "$certificate"
+    else
+        printf 'If an open Chromium window still shows a security warning, restart Chromium and reopen the HTTPS URL.\n'
     fi
 }
 
