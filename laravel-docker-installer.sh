@@ -1302,7 +1302,7 @@ case "$1" in
         fi
         exec cargo run --locked --quiet -- --no-interaction key:generate --show
         ;;
-    command)
+    laravel|command)
         shift
         if [[ $DOCKER_LARAVEL_FRAMEWORK == go ]]; then
             exec go run -mod=readonly . "$@"
@@ -1315,6 +1315,38 @@ case "$1" in
     reverb) exec python3 "$directory/dev.py" watch reverb:start ;;
 esac
 DEV
+cat > "$stage/laravel.bash" <<'LARAVEL'
+laravel() (
+    local project_dir managed
+    local -a tty=()
+    project_dir=$(pwd -P) || return
+    managed=.laravel-rust-docker
+
+    while [[ ! -f $project_dir/$managed/compose.yaml ]]; do
+        if [[ $project_dir == / ]]; then
+            if type -P laravel >/dev/null; then
+                command laravel "$@"
+                return
+            fi
+            printf '%s\n' 'Run laravel from an application set up with laracker.' >&2
+            return 1
+        fi
+        project_dir=${project_dir%/*}
+        project_dir=${project_dir:-/}
+    done
+
+    if [[ ! -f $project_dir/$managed/laravel.bash ]]; then
+        printf '%s\n' 'Run laracker --existing from the application root to enable this binding.' >&2
+        return 1
+    fi
+    if [[ ! -t 0 || ! -t 1 ]]; then tty=(-T); fi
+
+    # Use the project name in the generated Compose file.
+    unset COMPOSE_PROJECT_NAME
+    docker compose --env-file /dev/null -f "$project_dir/$managed/compose.yaml" \
+        exec "${tty[@]}" app bash "$managed/dev.sh" laravel "$@"
+)
+LARAVEL
 cat > "$stage/dev.py" <<'DEV'
 import hashlib
 import json
@@ -1474,7 +1506,7 @@ apply_configuration() {
     render_configuration
     # Detect edits before replacing managed templates; never overwrite a file we don't own.
     local -a checked_files=(.gitignore build/.dockerignore build/Dockerfile compose.yaml dev.sh dev.py
-        frontend.json ports.json required-features vite.config.mjs build/toolchain/.keep)
+        frontend.json laravel.bash ports.json required-features vite.config.mjs build/toolchain/.keep)
     local toolchain
     if [[ -f $stage/Caddyfile ]]; then checked_files+=(Caddyfile); fi
     : > "$stage/build/toolchain/.keep"
@@ -1623,6 +1655,7 @@ if [[ $https == yes ]]; then
     printf 'Import this local root certificate into that machine’s trust store\n%s/%s\n' "$root" "$ca_file"
 fi
 if [[ $mailpit == yes ]]; then printf 'Mailpit  http://localhost:%s\n' "$mail_port"; fi
+printf 'Enable the Laravel command with %q %q\n' source "$root/$managed/laravel.bash"
 printf 'Follow logs with:'
 printf ' %q' "${compose[@]}" logs -f
 printf '\n'

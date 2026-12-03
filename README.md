@@ -8,7 +8,7 @@ laracker() (set -o pipefail; curl -fsSL https://raw.githubusercontent.com/zpm-pa
 
 ## Create and start an app
 
-Run from the directory where you want the new app.
+Run from the directory where you want the new app. The installer downloads the latest official release and reads the app's Rust or Go toolchain and Node requirements for Docker.
 
 ```bash
 laracker --rust --vue --mailpit "My Rust Vue App"
@@ -40,10 +40,16 @@ Ports are picked and remembered per app. The script prints the URLs, a log comma
 
 ## Run commands and stop
 
-The script downloads the latest official release for new apps and reads the project's Rust or Go toolchain and Node requirements for the containers. The database, queue worker, and Vite run in Docker. Migrations are manual. For example, run this from the app root when you want to apply them.
+After setup, load the generated Bash function from the app root. It uses the Docker stack for the project you are in, including when you run it from a subdirectory.
 
 ```bash
-docker compose --env-file /dev/null -f .laravel-rust-docker/compose.yaml exec app bash .laravel-rust-docker/dev.sh command migrate
+source .laravel-rust-docker/laravel.bash
+```
+
+Run migrations when you're ready to set up the database.
+
+```bash
+laravel migrate
 ```
 
 To stop the stack, replace `logs -f` in the printed Compose command with `stop`. The app key and database data persist across stops and reruns.
