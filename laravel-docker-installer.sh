@@ -31,6 +31,7 @@ Creates a Laravel app and starts its Docker stack. The default app name is my-ap
 --wildcard-domains='*' serves any one-level subdomain and enables HTTPS.
 
 Ports are assigned per project. The installer reuses available ports from earlier runs.
+On native Linux, local HTTPS can use another loopback address to keep port 443.
 Set a port override to require a specific port.
 
 Optional environment variables:
@@ -88,7 +89,7 @@ LAUNCHER
 }
 
 configure_local_https() (
-    local project=$1 domains=$2 temporary updated_hosts anchor platform refresh=no
+    local project=$1 domains=$2 address=$3 temporary updated_hosts anchor platform refresh=no
     PATH=/usr/sbin:/usr/bin:/sbin:/bin:/opt/homebrew/bin:/usr/local/bin
     export PATH
 
@@ -119,10 +120,10 @@ configure_local_https() (
     flock 8 || exit
     [[ -f /etc/hosts ]] || exit 1
     updated_hosts=$temporary/hosts
-    awk -v names="$domains" -v marker="# laracker:$project" '
+    awk -v names="$domains" -v address="$address" -v marker="# laracker:$project" '
         BEGIN { split(names, requested); for (i in requested) nameset[requested[i]] = 1 }
         substr($0, length($0) - length(marker) + 1) == marker {
-            if (!seen++) print "127.0.0.1 " names " " marker
+            if (!seen++) print address " " names " " marker
             next
         }
         {
@@ -130,7 +131,7 @@ configure_local_https() (
             sub(/#.*/, "", entry)
             count = split(entry, fields)
             for (i = 2; i <= count; i++) {
-                if (tolower(fields[i]) in nameset && fields[1] != "127.0.0.1") {
+                if (tolower(fields[i]) in nameset && fields[1] != address) {
                     printf "Resolve the existing /etc/hosts entry for %s (%s).\n", fields[i], fields[1] > "/dev/stderr"
                     conflict = 1
                 }
@@ -139,7 +140,7 @@ configure_local_https() (
         }
         END {
             if (conflict) exit 1
-            if (!seen) print "127.0.0.1 " names " " marker
+            if (!seen) print address " " names " " marker
         }
     ' /etc/hosts > "$updated_hosts" || exit
 
@@ -168,6 +169,25 @@ configure_local_https() (
         cat "$updated_hosts" > /etc/hosts || exit
     fi
 )
+
+configure_chromium_trust() {
+    local certificate=$1 nickname=$2 base database manual=no
+    # Chromium uses the legacy NSS database when it exists, including inside a Snap home.
+    for base in "$HOME" "$HOME/snap/chromium/current" "$HOME/snap/chromium/common"; do
+        database=$base/.pki/nssdb
+        if [[ ! -f $database/cert9.db ]]; then
+            database=$base/.local/share/pki/nssdb
+        fi
+        [[ -f $database/cert9.db ]] || continue
+        if ! command -v certutil >/dev/null ||
+            ! certutil -A -d "sql:$database" -n "$nickname" -t 'C,,' -i "$certificate"; then
+            manual=yes
+        fi
+    done
+    if [[ $manual == yes ]]; then
+        printf 'If Chromium reports a certificate error, import %s in its certificate manager (chrome://settings/certificates).\n' "$certificate"
+    fi
+}
 
 shell_bindings() {
     cat <<'BASH'
@@ -787,6 +807,15 @@ timeout=${LARAVEL_DOCKER_WAIT:-120}
 project_hash=$(printf '%s' "$root" | "${sha256[@]}")
 project=laravel-$framework-${project_hash:0:12}
 project_mount="type=bind,source=$root,target=/project,readonly"
+local_host_setup=no
+alternate_loopback=no
+if [[ $https == yes && $host_setup == yes && -z ${WSL_DISTRO_NAME:-} ]] &&
+    ! grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
+    local_host_setup=yes
+    if [[ ${OSTYPE:-} == linux* && $(docker info --format '{{.OperatingSystem}}') != 'Docker Desktop' ]]; then
+        alternate_loopback=yes
+    fi
+fi
 
 printf 'Checking the project toolchains and development settings…\n'
 node_version=$(select_node_version "$root") || fail 'Could not select the Node toolchain.'
@@ -800,13 +829,15 @@ collect_listeners() {
         (lsof -nP -iTCP -sTCP:LISTEN -Fn 2>/dev/null || true) |
             sed -n 's/^n//p' > "$stage/socket-addresses"
     fi
+    awk -v marker="laracker:$project" '$NF ~ /^laracker:/ && $NF != marker { print $1 }' \
+        /etc/hosts > "$stage/laracker-addresses"
 
     # Docker Desktop can publish on a host that differs from the current shell.
     docker ps --quiet > "$stage/container-ids"
     mapfile -t containers < "$stage/container-ids"
     : > "$stage/docker-bindings"
     if (("${#containers[@]}")); then
-        docker inspect --format '{{ $project := index .Config.Labels "com.docker.compose.project" }}{{ $service := index .Config.Labels "com.docker.compose.service" }}{{ range $target, $bindings := .NetworkSettings.Ports }}{{ range $bindings }}{{ printf "%s\t%s\t%s\t%s\n" $project $service $target .HostPort }}{{ end }}{{ end }}' \
+        docker inspect --format '{{ $project := index .Config.Labels "com.docker.compose.project" }}{{ $service := index .Config.Labels "com.docker.compose.service" }}{{ range $target, $bindings := .NetworkSettings.Ports }}{{ range $bindings }}{{ printf "%s\t%s\t%s\t%s\t%s\n" $project $service $target .HostIp .HostPort }}{{ end }}{{ end }}' \
             "${containers[@]}" > "$stage/docker-bindings" 2>/dev/null || true
     fi
 }
@@ -908,11 +939,11 @@ render_configuration() {
     docker run --rm --user "$(id -u):$(id -g)" --mount "$project_mount" \
         --mount "type=bind,source=$root/$stage,target=/out" -w /project python:3.12-slim \
         python /out/configure.py "$framework" "$project" "$node_version" "$mailpit_request" "$(id -u)" "$(id -g)" \
-        "${LARAVEL_DOCKER_HEALTH_PATH:-}" "$https" "${root##*/}" "$hostname" "$wildcard_domains" \
+        "${LARAVEL_DOCKER_HEALTH_PATH:-}" "$https" "${root##*/}" "$hostname" "$wildcard_domains" "$alternate_loopback" \
         "${port_overrides[@]}"
 }
 
-: > "$stage/rejected-ports"
+: > "$stage/rejected-bindings"
 cat > "$stage/configure.py" <<'PYTHON'
 import hashlib
 import json
@@ -920,11 +951,12 @@ import os
 import re
 import sys
 import tomllib
+from collections import defaultdict
 from pathlib import Path
 from urllib.parse import quote, unquote
 
 (framework, project, node, mailpit_request, uid, gid, health_override, https,
- app_dir, domain, wildcard_domains, *overrides) = sys.argv[1:]
+ app_dir, domain, wildcard_domains, alternate_loopback, *overrides) = sys.argv[1:]
 https = https == "yes"
 out = Path("/out")
 namespace = ".laravel-rust-docker"
@@ -1238,19 +1270,24 @@ def port_number(value):
 
 
 def select_ports(settings, active):
-    sockets = {
-        port for address in (out / "socket-addresses").read_text().splitlines()
-        if (port := port_number(address.rpartition(":")[2])) is not None
-    }
-    owners = {}
+    sockets = defaultdict(set)
+    for listener in (out / "socket-addresses").read_text().splitlines():
+        address, _, raw_port = listener.rpartition(":")
+        if (port := port_number(raw_port)) is not None:
+            sockets[port].add(address.strip("[]"))
+    owners = defaultdict(set)
     for line in (out / "docker-bindings").read_text().splitlines():
         parts = line.split("\t")
-        if len(parts) != 4:
+        if len(parts) != 5:
             continue
-        owner, service, target, port = parts
-        if target.endswith("/tcp") and (port := port_number(port)) is not None:
-            owners.setdefault(port, set()).add((owner, service))
-    rejected = {int(port) for port in (out / "rejected-ports").read_text().split()}
+        owner, service, target, address, raw_port = parts
+        if target.endswith("/tcp") and (port := port_number(raw_port)) is not None:
+            owners[address, port].add((owner, service))
+    rejected = set((out / "rejected-bindings").read_text().split())
+    reserved = set((out / "laracker-addresses").read_text().split())
+    loopback = "127.0.0.1"
+    extra_addresses = [f"127.0.0.{i}" for i in range(2, 255)] if alternate_loopback == "yes" else []
+    addresses = [loopback, *extra_addresses]
 
     # Reuse ports from installations that predate the saved port file.
     previous = read_generated_json("ports.json")
@@ -1258,20 +1295,35 @@ def select_ports(settings, active):
     for name in settings:
         bindings = legacy.get(name, {}).get("ports", [])
         for binding in bindings:
-            if isinstance(binding, str) and binding.startswith("127.0.0.1:"):
-                previous.setdefault(name, binding.split(":")[1])
+            parts = binding.split(":") if isinstance(binding, str) else []
+            if len(parts) == 3 and parts[0] in addresses:
+                previous.setdefault(name, parts[1])
+                if name == "proxy":
+                    previous.setdefault("proxy_address", parts[0])
                 break
 
     selected = {}
 
-    def available(name, port):
-        if port in rejected or port in selected.values():
+    def available(name, port, address=loopback):
+        if f"{address}:{port}" in rejected or (address, port) in selected.values():
             return False
-        if port in sockets or port in owners:
-            return owners.get(port) == {(project, name)}
-        return True
+        matching = {address, "::ffff:" + address, "0.0.0.0", "::", "*", ""}
+        published = set().union(*(owners.get((ip, port), ()) for ip in matching))
+        listeners = sockets[port] & matching
+        own_binding = published == {(project, name)}
+        if own_binding:
+            listeners -= {address, "::ffff:" + address}
+        return not listeners and (not published or own_binding)
 
-    # Reserve all requested and remembered ports before choosing new ones.
+    def https_address():
+        current = previous.get("proxy_address")
+        candidates = addresses
+        if port_number(previous.get("proxy")) == 443 and current in addresses:
+            candidates = [current, *addresses]
+        return next((address for address in candidates
+                     if (address == loopback or address not in reserved) and available("proxy", 443, address)), None)
+
+    # Honor overrides first, then prefer port 443 for native Linux HTTPS.
     for name, (variable, requested, _, _) in settings.items():
         if not requested:
             continue
@@ -1279,14 +1331,19 @@ def select_ports(settings, active):
         if port is None:
             fail(f"{variable} must be a port number between 1 and 65535.")
         if name in active:
-            if not available(name, port):
+            address = https_address() if name == "proxy" and port == 443 else loopback
+            if address is None or not available(name, port, address):
                 fail(f"{variable} requests port {port}, which is already in use. Choose another port or unset {variable}.")
-            selected[name] = port
+            selected[name] = (address, port)
+
+    if "proxy" in active and "proxy" not in selected and extra_addresses:
+        if address := https_address():
+            selected["proxy"] = (address, 443)
 
     for name in active:
         port = port_number(previous.get(name))
         if name not in selected and port is not None and available(name, port):
-            selected[name] = port
+            selected[name] = (loopback, port)
 
     for name in active:
         if name in selected:
@@ -1300,15 +1357,20 @@ def select_ports(settings, active):
             fail(f"Could not find an available port for {name}. Set {variable} to a free port.")
         if port != preferred:
             note(f"Port {preferred} is in use. Using {port} for {name}.")
-        selected[name] = port
+        selected[name] = (loopback, port)
 
     remembered = {name: previous[name] for name in settings if port_number(previous.get(name)) is not None}
-    remembered.update(selected)
+    remembered.update({name: port for name, (_, port) in selected.items()})
+    proxy_address = selected.get("proxy", (loopback, 443))[0]
+    saved_address = proxy_address if "proxy" in selected else previous.get("proxy_address")
+    if saved_address in extra_addresses:
+        remembered["proxy_address"] = saved_address
     (out / "ports.json").write_text(json.dumps(remembered, indent=2) + "\n")
-    (out / "automatic-ports").write_text(
-        "".join(f"{port}\n" for name, port in selected.items() if not settings[name][1])
+    (out / "automatic-bindings").write_text(
+        "".join(f"{address}:{port}\n" for name, (address, port) in selected.items()
+                if not settings[name][1] or (name == "proxy" and port == 443 and extra_addresses))
     )
-    return [str(selected.get(name, defaults[2])) for name, defaults in settings.items()]
+    return [str(selected.get(name, (loopback, defaults[2]))[1]) for name, defaults in settings.items()], proxy_address
 
 
 app_override, vite_override, reverb_override, mail_override, https_override = overrides
@@ -1322,7 +1384,8 @@ settings = {
 active_ports = ["proxy"] if https else ["app", "vite"] + (["reverb"] if reverb else [])
 if mailpit:
     active_ports.append("mailpit")
-app_port, vite_port, reverb_port, mail_port, tls_port = select_ports(settings, active_ports)
+ports, proxy_address = select_ports(settings, active_ports)
+app_port, vite_port, reverb_port, mail_port, tls_port = ports
 
 aliases = []
 wildcard = wildcard_domains == "*"
@@ -1492,13 +1555,14 @@ if https:
     domain_names = list(routes)
     if wildcard:
         routes["*." + domain] = "app:8000"
-    caddyfile = "{\n    local_certs\n    skip_install_trust\n    auto_https disable_redirects\n}\n"
+    # The proxy only publishes TCP, so advertise HTTP/1.1 and HTTP/2.
+    caddyfile = "{\n    local_certs\n    skip_install_trust\n    auto_https disable_redirects\n    servers {\n        protocols h1 h2\n    }\n}\n"
     for hostname, upstream in routes.items():
         caddyfile += f"\nhttps://{hostname} {{\n    reverse_proxy {upstream}\n}}\n"
     (out / "Caddyfile").write_text(caddyfile)
     services["proxy"] = {
         "image": "caddy:2.10-alpine",
-        "ports": published(tls_port, 443),
+        "ports": [f"{proxy_address}:{tls_port}:443"],
         "volumes": ["./Caddyfile:/etc/caddy/Caddyfile:ro", "https-data:/data"],
         "networks": {"default": {"aliases": domain_names}},
         "labels": {"dev.zpmpackages.caddyfile": hashlib.sha256(caddyfile.encode()).hexdigest()},
@@ -1558,7 +1622,8 @@ export default async (context) => {
     database, "yes" if not env.get("APP_KEY") else "no", "yes" if reverb else "no",
     "yes" if mailpit else "no", " ".join(worker_services), app_url, vite_url, reverb_url,
     " ".join(domain_names), domain if wildcard else "",
-    " ".join(volume["name"] for volume in volumes.values() if volume.get("external")), mail_port, *support_services,
+    " ".join(volume["name"] for volume in volumes.values() if volume.get("external")), mail_port,
+    proxy_address, *support_services,
 ]) + "\n")
 PYTHON
 
@@ -1904,7 +1969,8 @@ apply_configuration() {
     wildcard_domain=${plan[9]}
     read -r -a data_volumes <<< "${plan[10]}"
     mail_port=${plan[11]}
-    services=("${plan[@]:12}" app vite "${workers[@]}")
+    proxy_address=${plan[12]}
+    services=("${plan[@]:13}" app vite "${workers[@]}")
     [[ $reverb != yes ]] || services+=(reverb)
     [[ $https != yes ]] || services+=(proxy)
     if [[ ! -e .env && ! -L .env ]]; then
@@ -1943,27 +2009,28 @@ for attempt in 1 2 3 4 5; do
         </dev/null 2>&1 | tee "$stage/start.log"; then
         break
     fi
-    conflict=$(sed -nE '/address already in use|port is already allocated/{
-        s/.*127[.]0[.]0[.]1:([0-9]+).*/\1/
+    conflict=$(sed -nE '/address already in use|port is already allocated|cannot assign requested address/{
+        s/.*(127[.]0[.]0[.][0-9]+:[0-9]+).*/\1/
         t found
         b
         :found
         p
         q
     }' "$stage/start.log")
-    if [[ $attempt == 5 || -z $conflict ]] || ! grep -Fxq -- "$conflict" "$stage/automatic-ports"; then
+    if [[ $attempt == 5 || -z $conflict ]] || ! grep -Fxq -- "$conflict" "$stage/automatic-bindings"; then
         "${compose[@]}" ps
         printf 'Inspect logs with:'
         printf ' %q' "${compose[@]}" logs --tail=100
         printf '\n'
         exit 1
     fi
-    printf '%s\n' "$conflict" >> "$stage/rejected-ports"
-    printf 'Port %s became unavailable. Selecting another port…\n' "$conflict"
+    printf '%s\n' "$conflict" >> "$stage/rejected-bindings"
+    if [[ $conflict != 127.0.0.1:* ]] && grep -q 'cannot assign requested address' "$stage/start.log"; then
+        alternate_loopback=no
+    fi
+    printf '%s became unavailable. Selecting another listening address or port…\n' "$conflict"
     apply_configuration
 done
-printf '\nApp      %s\nVite     %s\n' "$app_url" "$vite_url"
-if [[ $reverb == yes ]]; then printf 'Reverb   %s\n' "$reverb_url"; fi
 if [[ $https == yes ]]; then
     ca_file=$managed/local-ca.crt
     "${compose[@]}" exec -T proxy cat /data/caddy/pki/authorities/local/root.crt </dev/null > "$stage/root.crt"
@@ -1974,25 +2041,29 @@ if [[ $https == yes ]]; then
         fail "The local CA changed. Move $ca_file aside, rerun, and trust the new certificate."
     fi
     host_configured=no
-    if [[ $host_setup == yes && -z ${WSL_DISTRO_NAME:-} ]] &&
-        ! grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
+    if [[ $local_host_setup == yes ]]; then
         if as_admin /bin/bash -c "$(declare -f configure_local_https)"$'\n''configure_local_https "$@"' \
-            laracker-host-setup "$project" "$domain_names" < "$stage/root.crt"; then
+            laracker-host-setup "$project" "$domain_names" "$proxy_address" < "$stage/root.crt"; then
             host_configured=yes
             printf '\nConfigured local HTTPS in /etc/hosts and the system trust store.\n'
+            if [[ ${OSTYPE:-} == linux* ]]; then
+                configure_chromium_trust "$root/$ca_file" "$project"
+            fi
         else
             printf '\nAutomatic HTTPS host setup failed. See the manual setup below.\n' >&2
         fi
     fi
     if [[ $host_configured == no ]]; then
         printf '\nAdd this line to the hosts file on the machine running your browser\n'
-        printf '127.0.0.1 %s\n' "$domain_names"
+        printf '%s %s\n' "$proxy_address" "$domain_names"
         printf 'Import this local root certificate into that machine’s trust store\n%s/%s\n' "$root" "$ca_file"
     fi
     if [[ -n $wildcard_domain ]]; then
-        printf 'Map *.%s to 127.0.0.1 in local DNS, or add each subdomain to your hosts file.\n' "$wildcard_domain"
+        printf 'Map *.%s to %s in local DNS, or add each subdomain to your hosts file.\n' "$wildcard_domain" "$proxy_address"
     fi
 fi
+printf '\nApp      %s\nVite     %s\n' "$app_url" "$vite_url"
+if [[ $reverb == yes ]]; then printf 'Reverb   %s\n' "$reverb_url"; fi
 if [[ $mailpit == yes ]]; then printf 'Mailpit  http://localhost:%s\n' "$mail_port"; fi
 printf 'Project commands  %q\n' "$root/$managed/project.sh"
 if ! install_project_shell "$root"; then

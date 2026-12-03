@@ -47,6 +47,10 @@ Ports are picked and remembered per app. The script prints the URLs and a log co
 
 On Linux with `update-ca-certificates` or `update-ca-trust`, and on macOS, the installer uses `sudo` to update `/etc/hosts` and trust the project's local root CA in the system certificate store. It adds the app, Vite, and any configured named subdomains and reuses the same hosts entry on subsequent runs. The hosts and trust settings persist across reboot.
 
+HTTPS URLs omit the port when the proxy uses `443`. With native Docker on Linux, Laracker can use another loopback address on `443` when `127.0.0.1:443` is occupied. Rerun `laracker --existing` to move an existing project to `443` when available. If a listener occupies `443` on all addresses, Laracker uses an available fallback port and includes it in the URLs. Set `LARAVEL_DOCKER_HTTPS_PORT=443` to require the standard port.
+
+On Linux, when `certutil` is installed, Laracker also trusts the root CA in existing Chromium NSS stores, including the Chromium Snap. If Chromium still reports a certificate error, import `.laravel-rust-docker/local-ca.crt` as a trusted authority through `chrome://settings/certificates` and restart the browser.
+
 For a Windows browser with WSL2, or a browser on a separate machine, use the hosts entry and `.laravel-rust-docker/local-ca.crt` path printed by the installer. Edit the browser machine's hosts file and import the certificate into its trusted root store with administrator access. Use `--no-host-setup` to request these instructions on Linux or macOS. A browser that uses its own trust store may also need the certificate imported there.
 
 The `--wildcard-domains='*'` option still needs local DNS for arbitrary subdomains, or individual entries in the hosts file.
