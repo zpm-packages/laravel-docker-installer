@@ -2,33 +2,36 @@
 # Copyright (c) 2026 ZPM Packages. Released under the MIT License.
 set -euo pipefail
 
-main() {
-fail() { printf 'Laravel Rust Docker: %s\n' "$*" >&2; exit 1; }
+fail() {
+    printf '%s\n' "$*" >&2
+    exit 1
+}
 
-mailpit=auto
-https=no
-hostname=${LARAVEL_DOCKER_DOMAIN:-}
-wildcard_domains=
-while (( $# )); do
-    case "$1" in
-        -h|--help)
-            cat <<'HELP'
-Usage: bash laravel-rust-docker-installer.sh [options]
-       curl -fsSL URL | bash -s -- [options]
+usage() {
+    cat <<'HELP'
+Usage: laravel-rust-docker [options] [app-name]
+       laravel-rust-docker --existing [options]
 
-Run from the Laravel Rust application root. Requires Bash, Docker and Docker Compose.
---mailpit requests Mailpit even when the configured default mailer is log.
---https sets up HTTPS for an appname.test domain and prints host setup instructions.
+Creates a Laravel Rust app and starts its Docker stack. The default app name is my-app.
+Run --existing from a Laravel Rust application root to start or update that app.
+
+--vue or --svelte selects the frontend. React is the default.
+--https enables local HTTPS (default).
+--http uses localhost over HTTP.
+--mailpit requests Mailpit for a compatible SMTP mailer.
 --hostname=my-app.test sets the local hostname and enables HTTPS.
 --wildcard-domains=app,dev,www adds specific subdomains and enables HTTPS.
 --wildcard-domains='*' serves any one-level subdomain and enables HTTPS.
 
+Ports are assigned per project. The installer reuses available ports from earlier runs.
+Set a port override to require a specific port.
+
 Optional environment variables:
-  LARAVEL_DOCKER_APP_PORT       Host HTTP port (default 8000)
-  LARAVEL_DOCKER_VITE_PORT      Host Vite port (default 5173)
-  LARAVEL_DOCKER_REVERB_PORT    Host Reverb port for HTTP mode (default 8080)
-  LARAVEL_DOCKER_MAILPIT_PORT   Host Mailpit web port (default 8025)
-  LARAVEL_DOCKER_HTTPS_PORT     Host HTTPS port (default 443)
+  LARAVEL_DOCKER_APP_PORT       Host HTTP port (preferred 8000)
+  LARAVEL_DOCKER_VITE_PORT      Host Vite port (preferred 5173)
+  LARAVEL_DOCKER_REVERB_PORT    Host Reverb port for HTTP mode (preferred 8080)
+  LARAVEL_DOCKER_MAILPIT_PORT   Host Mailpit web port (preferred 8025)
+  LARAVEL_DOCKER_HTTPS_PORT     Host HTTPS port (preferred 443)
   LARAVEL_DOCKER_DOMAIN         Override the generated .test domain for HTTPS
   LARAVEL_DOCKER_NODE           Numeric Node Docker tag (e.g. 24 or 24.11.1)
   LARAVEL_DOCKER_HEALTH_PATH    Override the application HTTP health route
@@ -38,39 +41,438 @@ Mailpit uses a registered smtp mailer that supports plaintext SMTP with
 MAIL_HOST/MAIL_PORT, MAIL_URL, or SMTP_URL. Otherwise the local mailer logs.
 Generated files live in .laravel-rust-docker/. Run again after configuration changes.
 HELP
-            exit 0
+}
+
+main() {
+    local name=my-app name_set=no frontend=react existing=no mailpit=auto
+    local https=yes https_requested=no http_requested=no
+    local hostname=${LARAVEL_DOCKER_DOMAIN:-} wildcard_domains= argument
+    for argument in "$@"; do
+        case "$argument" in
+            -h|--help) usage; return ;;
+            --existing) existing=yes ;;
+            --vue|--svelte)
+                if [[ $frontend != react && $frontend != "${argument#--}" ]]; then
+                    fail 'Choose either --vue or --svelte.'
+                fi
+                frontend=${argument#--}
+                ;;
+            --mailpit) mailpit=requested ;;
+            --http) http_requested=yes ;;
+            --https) https_requested=yes ;;
+            --hostname=*)
+                https_requested=yes
+                hostname=${argument#*=}
+                [[ -n $hostname ]] || fail '--hostname expects a .test hostname.'
+                ;;
+            --wildcard-domains=*)
+                https_requested=yes
+                wildcard_domains=${argument#*=}
+                [[ -n $wildcard_domains ]] || fail '--wildcard-domains expects * or a comma-separated list.'
+                ;;
+            -*) fail "Unknown argument '$argument'. See --help." ;;
+            ''|.|..|*/*) fail 'Choose a name for a new directory in the current folder.' ;;
+            *)
+                [[ $name_set == no ]] || fail 'Provide one app name. See --help.'
+                name=$argument
+                name_set=yes
+                ;;
+        esac
+    done
+
+    if [[ $http_requested == yes ]]; then
+        [[ $https_requested == no ]] || fail '--http cannot be combined with HTTPS or domain options.'
+        https=no
+    fi
+    if [[ $existing == yes && ( $name_set == yes || $frontend != react ) ]]; then
+        fail 'Run --existing in the application directory. Set the name and frontend when creating an app.'
+    fi
+
+    check_docker
+    if [[ $existing == no ]]; then
+        create_project "$name" "$frontend"
+        cd -- "$name"
+    fi
+    setup_docker
+}
+
+check_docker() {
+    [[ ${BASH_VERSINFO[0]} -ge 4 ]] || fail 'Bash 4 or newer is required.'
+    command -v docker >/dev/null || fail 'Docker is required.'
+    command -v flock >/dev/null || fail 'Install flock (util-linux on Linux, brew install flock on macOS).'
+    if command -v sha256sum >/dev/null; then
+        sha256=(sha256sum)
+    elif command -v shasum >/dev/null; then
+        sha256=(shasum -a 256)
+    else
+        fail 'Install sha256sum or shasum.'
+    fi
+    docker compose up --help | grep -- '--wait' >/dev/null ||
+        fail 'Install a Docker Compose version that supports up --wait.'
+    docker info >/dev/null 2>&1 || fail 'Start Docker or enable Docker Desktop integration in this WSL distribution.'
+}
+
+create_project() (
+    local project=$1 frontend=$2 repo release_url tag move=mv
+    if [[ -e $project || -L $project ]]; then
+        fail "An entry named \"$project\" already exists in the current folder."
+    fi
+
+    if [[ ${OSTYPE:-} == darwin* ]]; then
+        command -v gmv >/dev/null || fail 'Install GNU coreutils with brew install coreutils.'
+        move=gmv
+    fi
+
+    repo=https://github.com/laravel/rust
+    release_url=$(curl -fsS -o /dev/null -w '%{redirect_url}' "$repo/releases/latest") ||
+        fail 'Could not resolve the latest Laravel Rust release.'
+    tag=${release_url##*/}
+    if [[ $release_url != "$repo/releases/tag/$tag" || ! $tag =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
+        fail 'Could not resolve the latest Laravel Rust release.'
+    fi
+
+    stage=$(mktemp -d ./.laravel-rust-create.XXXXXXXX)
+    trap 'rm -rf -- "$stage"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    curl -fsSL --proto '=https' --proto-redir '=https' "$repo/archive/refs/tags/$tag.tar.gz" -o "$stage/release.tar.gz"
+    mkdir -- "$stage/app"
+    tar -xzf "$stage/release.tar.gz" --strip-components=1 -C "$stage/app"
+
+    if [[ ! -f $stage/app/Cargo.toml || ! -f $stage/app/src/main.rs || ! -f $stage/app/.env.example ]]; then
+        fail "Laravel Rust $tag did not contain the expected application scaffold."
+    fi
+    # Keep the welcome page usable before the database tables are created manually.
+    (umask 077; awk '
+        /^SESSION_DRIVER=/ { print "SESSION_DRIVER=cookie"; found = 1; next }
+        { print }
+        END { if (!found) print "SESSION_DRIVER=cookie" }
+    ' "$stage/app/.env.example" > "$stage/app/.env")
+    if [[ $frontend != react ]]; then
+        scaffold_frontend "$stage/app" "$frontend"
+    fi
+
+    # Publish the prepared scaffold in one move, even if another process creates the destination.
+    if ! "$move" -nT -- "$stage/app" "$project" || [[ -d $stage/app ]]; then
+        if [[ -e $project || -L $project ]]; then
+            fail "An entry named \"$project\" already exists in the current folder."
+        fi
+        fail "Could not create the directory \"$project\"."
+    fi
+
+    if [[ $frontend == react ]]; then
+        printf 'Created %s from Laravel Rust %s.\n' "$project" "$tag"
+    else
+        printf 'Created %s from Laravel Rust %s with %s.\n' "$project" "$tag" "$frontend"
+    fi
+)
+
+scaffold_frontend() {
+    local destination=$1 frontend=$2 physical adapter plugin_import plugin
+    local -a runtime
+    physical=$(cd "$destination" && pwd -P)
+    [[ $physical != *','* && $physical != *$'\n'* ]] ||
+        fail 'Use a parent directory without commas or newlines for Docker bind mounts.'
+    runtime=(docker run --rm -i --user "$(id -u):$(id -g)"
+        --mount "type=bind,source=$physical,target=/app" -w /app
+        -e npm_config_cache=/tmp/npm-cache node:22-bookworm-slim node)
+
+    case "$frontend" in
+        vue)
+            adapter=@inertiajs/vue3
+            plugin_import="import vue from '@vitejs/plugin-vue';"
+            plugin=vue
+            write_vue_pages "$destination"
             ;;
-        --mailpit) mailpit=requested ;;
-        --https) https=yes ;;
-        --hostname=*)
-            https=yes
-            hostname=${1#*=}
-            [[ -n $hostname ]] || fail '--hostname expects a .test hostname.'
+        svelte)
+            adapter=@inertiajs/svelte
+            plugin_import="import { svelte } from '@sveltejs/vite-plugin-svelte';"
+            plugin=svelte
+            write_svelte_pages "$destination"
             ;;
-        --wildcard-domains=*)
-            https=yes
-            wildcard_domains=${1#*=}
-            [[ -n $wildcard_domains ]] || fail '--wildcard-domains expects * or a comma-separated list.'
-            ;;
-        *) fail "Unknown argument '$1'. See --help." ;;
     esac
-    shift
-done
-[[ ${BASH_VERSINFO[0]} -ge 4 ]] || fail 'Bash 4 or newer is required.'
+
+    cat > "$destination/resources/js/app.ts" <<ENTRY
+import '../css/app.css';
+import { createInertiaApp, router } from '$adapter';
+
+void createInertiaApp({
+    serverHead: true,
+    progress: {
+        color: '#F53003',
+    },
+});
+
+if (import.meta.env.DEV && typeof document !== 'undefined') {
+    document.addEventListener('laravel:restarted', (event) => {
+        event.preventDefault();
+        router.reload();
+    });
+}
+ENTRY
+
+    cat > "$destination/vite.config.ts" <<VITE
+import inertia from '@inertiajs/vite';
+import tailwindcss from '@tailwindcss/vite';
+$plugin_import
+import laravel from 'laravel-vite-plugin';
+import { defineConfig, lazyPlugins } from 'vite-plus';
+
+export default defineConfig({
+    lint: {
+        ignorePatterns: ['public/**', 'bootstrap/ssr/**', 'storage/**', 'target/**'],
+        options: { denyWarnings: true },
+    },
+    fmt: {
+        printWidth: 120,
+        tabWidth: 4,
+        singleQuote: true,
+        ignorePatterns: ['**/*.md', 'resources/views/**'],
+    },
+    plugins: lazyPlugins(() => [
+        laravel({
+            input: 'resources/js/app.ts',
+            refresh: ['resources/views/**'],
+            detectTls: false,
+        }),
+        inertia(),
+        $plugin(),
+        tailwindcss(),
+    ]),
+    server: {
+        host: 'localhost',
+        watch: { ignored: ['**/storage/**', '**/target/**'] },
+    },
+});
+VITE
+
+    printf 'Preparing the %s frontend and dependency lockfile…\n' "$frontend"
+    (
+        cd "$destination"
+        "${runtime[@]}" - "$frontend" "$adapter" <<'NODE'
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+
+const [frontend, adapter] = process.argv.slice(2);
+const isVue = frontend === 'vue';
+const readJson = (path) => JSON.parse(fs.readFileSync(path, 'utf8'));
+const writeJson = (path, data) => fs.writeFileSync(path, JSON.stringify(data, null, 4) + '\n');
+
+const manifest = readJson('package.json');
+const lock = readJson('package-lock.json');
+const inertiaVersion = lock.packages['node_modules/@inertiajs/vite']?.version;
+if (!inertiaVersion?.startsWith('3.')) {
+    throw new Error('The released scaffold must provide a locked Inertia v3 Vite plugin.');
+}
+
+const reactPackages = [
+    '@inertiajs/react', '@types/react', '@types/react-dom', '@vitejs/plugin-react',
+    'react', 'react-dom', 'vgpu', '@vgpu/wgsl',
+];
+for (const name of reactPackages) {
+    delete manifest.dependencies[name];
+    delete manifest.devDependencies[name];
+}
+manifest.dependencies['@inertiajs/vite'] = inertiaVersion;
+manifest.dependencies[adapter] = inertiaVersion;
+if (isVue) {
+    manifest.dependencies.vue = '^3.5.0';
+    manifest.devDependencies['@vitejs/plugin-vue'] = '^6.0.0';
+    manifest.devDependencies['vue-tsc'] = '^3.0.0';
+    manifest.scripts['types:check'] = 'vue-tsc --noEmit';
+} else {
+    manifest.dependencies.svelte = '^5.46.4';
+    manifest.devDependencies['@sveltejs/vite-plugin-svelte'] = '^7.0.0';
+    manifest.devDependencies['svelte-check'] = '^4.0.0';
+    manifest.scripts['types:check'] = 'svelte-check --tsconfig ./tsconfig.json';
+}
+for (const kind of ['dependencies', 'devDependencies']) {
+    manifest[kind] = Object.fromEntries(Object.entries(manifest[kind]).sort(([left], [right]) =>
+        left.localeCompare(right, 'en')));
+}
+writeJson('package.json', manifest);
+
+const tsconfig = readJson('tsconfig.json');
+delete tsconfig.compilerOptions.jsx;
+tsconfig.compilerOptions.types = tsconfig.compilerOptions.types.filter((type) => type !== '@vgpu/wgsl/wgsl-types');
+tsconfig.include = ['resources/js/**/*.ts', 'resources/js/**/*.' + frontend, 'vite.config.ts'];
+const formattedTsconfig = JSON.stringify(tsconfig, null, 4).replace(/\[\n(?:\s+"[^"]*",?\n)+\s*\]/g, (array) =>
+    '[' + JSON.parse(array).map((item) => JSON.stringify(item)).join(', ') + ']');
+fs.writeFileSync('tsconfig.json', formattedTsconfig + '\n');
+
+const view = 'resources/views/app.html';
+const template = fs.readFileSync(view, 'utf8');
+if (!template.includes('resources/js/app.tsx') || !template.includes('~ ".tsx"')) {
+    throw new Error('The released scaffold uses an unexpected Inertia asset template.');
+}
+fs.writeFileSync(view, template.replace(/^[ \t]*\{\{ vite_react_refresh\(\) \}\}\r?\n/m, '')
+    .replace('resources/js/app.tsx', 'resources/js/app.ts')
+    .replace('~ ".tsx"', '~ ".' + frontend + '"'));
+
+for (const file of ['resources/js/app.tsx', 'resources/js/pages/Welcome.tsx', 'resources/js/pages/Error.tsx']) {
+    fs.unlinkSync(file);
+}
+fs.rmSync('resources/js/welcome', { recursive: true, force: true });
+
+const label = isVue ? 'Vue' : 'Svelte';
+if (fs.existsSync('AGENTS.md')) {
+    const guidance = fs.readFileSync('AGENTS.md', 'utf8').replaceAll('React', label);
+    fs.writeFileSync('AGENTS.md', guidance);
+}
+const skill = '.agents/skills/inertia-frontend/SKILL.md';
+if (fs.existsSync(skill)) {
+    fs.writeFileSync(skill, [
+        '---',
+        'name: inertia-frontend',
+        'description: Builds Inertia v3 pages and forms with ' + label + ', TypeScript, Tailwind, and Vite Plus.',
+        '---',
+        '',
+        '# Inertia frontend with ' + label,
+        '',
+        'Match the Rust Inertia component names with pages in `resources/js/pages/` using the `.' + frontend + '` extension.',
+        'Use the Inertia adapter `' + adapter + '` for links, forms, and shared props.',
+        'Consult the installed Laravel Rust framework documentation for the server-side Inertia API.',
+        'Verify changes with `npm run types:check`, `npm run check`, and `npm run build`.',
+        '',
+    ].join('\n'));
+}
+
+execFileSync('npm', [
+    'install', '--package-lock-only', '--engine-strict', '--ignore-scripts', '--no-audit', '--no-fund',
+], { stdio: ['ignore', 'inherit', 'inherit'] });
+NODE
+    )
+}
+
+write_vue_pages() {
+    local destination=$1
+    cat > "$destination/resources/js/pages/Welcome.vue" <<'VUE'
+<script setup lang="ts">
+import { Head } from '@inertiajs/vue3';
+
+defineProps<{
+    name: string;
+    laravelVersion: string;
+    status?: string | null;
+}>();
+</script>
+
+<template>
+    <Head :title="name" />
+
+    <main class="grid min-h-screen place-items-center bg-stone-50 px-6 py-16 text-stone-900">
+        <section class="w-full max-w-xl rounded-2xl border border-stone-200 bg-white p-8 shadow-sm sm:p-12">
+            <h1 class="font-serif text-5xl sm:text-6xl">{{ name }}</h1>
+            <p class="mt-4 text-stone-600">Laravel Rust {{ laravelVersion }} with Vue 3 and Inertia.</p>
+            <p v-if="status" role="status" class="mt-6 rounded-lg bg-emerald-50 p-3 text-sm text-emerald-900">
+                {{ status }}
+            </p>
+            <nav aria-label="Documentation" class="mt-8 flex flex-wrap gap-x-6 gap-y-3 text-sm font-medium">
+                <a href="https://laravel.com/rust/docs" class="text-emerald-800 underline underline-offset-4">
+                    Laravel Rust docs
+                </a>
+                <a href="https://inertiajs.com/docs/v3" class="text-emerald-800 underline underline-offset-4">
+                    Inertia docs
+                </a>
+            </nav>
+        </section>
+    </main>
+</template>
+VUE
+    cat > "$destination/resources/js/pages/Error.vue" <<'VUE'
+<script setup lang="ts">
+import { Head, Link } from '@inertiajs/vue3';
+
+defineProps<{
+    error: {
+        status: number;
+        message: string;
+    };
+}>();
+</script>
+
+<template>
+    <Head :title="String(error.status)" />
+
+    <main class="grid min-h-screen place-items-center bg-stone-50 px-6 text-stone-900">
+        <section class="w-full max-w-lg rounded-2xl border border-stone-200 bg-white p-8 shadow-sm">
+            <h1 class="font-serif text-5xl">{{ error.status }}</h1>
+            <p class="mt-3 text-stone-600">{{ error.message }}</p>
+            <Link href="/" class="mt-6 inline-block text-sm font-medium text-emerald-800 underline underline-offset-4">
+                Back home
+            </Link>
+        </section>
+    </main>
+</template>
+VUE
+}
+
+write_svelte_pages() {
+    local destination=$1
+    cat > "$destination/resources/js/pages/Welcome.svelte" <<'SVELTE'
+<script lang="ts">
+    let { name, laravelVersion, status }: {
+        name: string;
+        laravelVersion: string;
+        status?: string | null;
+    } = $props();
+</script>
+
+<svelte:head>
+    <title>{name}</title>
+</svelte:head>
+
+<main class="grid min-h-screen place-items-center bg-stone-50 px-6 py-16 text-stone-900">
+    <section class="w-full max-w-xl rounded-2xl border border-stone-200 bg-white p-8 shadow-sm sm:p-12">
+        <h1 class="font-serif text-5xl sm:text-6xl">{name}</h1>
+        <p class="mt-4 text-stone-600">Laravel Rust {laravelVersion} with Svelte 5 and Inertia.</p>
+        {#if status}
+            <p role="status" class="mt-6 rounded-lg bg-orange-50 p-3 text-sm text-orange-900">{status}</p>
+        {/if}
+        <nav aria-label="Documentation" class="mt-8 flex flex-wrap gap-x-6 gap-y-3 text-sm font-medium">
+            <a href="https://laravel.com/rust/docs" class="text-orange-800 underline underline-offset-4">
+                Laravel Rust docs
+            </a>
+            <a href="https://inertiajs.com/docs/v3" class="text-orange-800 underline underline-offset-4">
+                Inertia docs
+            </a>
+        </nav>
+    </section>
+</main>
+SVELTE
+    cat > "$destination/resources/js/pages/Error.svelte" <<'SVELTE'
+<script lang="ts">
+    import { Link } from '@inertiajs/svelte';
+
+    let { error }: {
+        error: {
+            status: number;
+            message: string;
+        };
+    } = $props();
+</script>
+
+<svelte:head>
+    <title>{error.status}</title>
+</svelte:head>
+
+<main class="grid min-h-screen place-items-center bg-stone-50 px-6 text-stone-900">
+    <section class="w-full max-w-lg rounded-2xl border border-stone-200 bg-white p-8 shadow-sm">
+        <h1 class="font-serif text-5xl">{error.status}</h1>
+        <p class="mt-3 text-stone-600">{error.message}</p>
+        <Link href="/" class="mt-6 inline-block text-sm font-medium text-orange-800 underline underline-offset-4">
+            Back home
+        </Link>
+    </section>
+</main>
+SVELTE
+}
+
+
+setup_docker() {
 [[ -f Cargo.toml && -d src && -f package.json ]] ||
     fail 'Run from the Laravel Rust project root (Cargo.toml, src/, and package.json).'
-command -v docker >/dev/null || fail 'Docker is required.'
-command -v flock >/dev/null || fail 'Install flock (util-linux on Linux, brew install flock on macOS).'
-if command -v sha256sum >/dev/null; then
-    sha256=(sha256sum)
-elif command -v shasum >/dev/null; then
-    sha256=(shasum -a 256)
-else
-    fail 'Install sha256sum or shasum.'
-fi
-docker compose up --help | grep -- '--wait' >/dev/null ||
-    fail 'Install a Docker Compose version that supports up --wait.'
-docker info >/dev/null 2>&1 || fail 'Start Docker or enable Docker Desktop integration in this WSL distribution.'
 
 root=$(pwd -P)
 [[ $root != *','* && $root != *$'\n'* ]] ||
@@ -85,8 +487,8 @@ stage=$(mktemp -d "$managed/.staging.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 mkdir -p "$stage/build/toolchain"
 
-host_ports=("${LARAVEL_DOCKER_APP_PORT:-8000}" "${LARAVEL_DOCKER_VITE_PORT:-5173}"
-    "${LARAVEL_DOCKER_REVERB_PORT:-8080}" "${LARAVEL_DOCKER_MAILPIT_PORT:-8025}")
+port_overrides=("${LARAVEL_DOCKER_APP_PORT:-}" "${LARAVEL_DOCKER_VITE_PORT:-}"
+    "${LARAVEL_DOCKER_REVERB_PORT:-}" "${LARAVEL_DOCKER_MAILPIT_PORT:-}" "${LARAVEL_DOCKER_HTTPS_PORT:-}")
 timeout=${LARAVEL_DOCKER_WAIT:-120}
 [[ $timeout =~ ^[1-9][0-9]{0,5}$ ]] || fail 'LARAVEL_DOCKER_WAIT must be a positive integer.'
 project_hash=$(printf '%s' "$root" | "${sha256[@]}")
@@ -132,11 +534,37 @@ if (pin) {
 NODE
 ) || fail 'Could not select the Node toolchain.'
 
-docker run --rm -i --user "$(id -u):$(id -g)" --mount "$project_mount" \
-    --mount "type=bind,source=$root/$stage,target=/out" -w /project python:3.12-slim \
-    python - "$project" "$node_version" "$mailpit" "$(id -u)" "$(id -g)" \
-    "${LARAVEL_DOCKER_HEALTH_PATH:-}" "$https" "${root##*/}" "$hostname" "$wildcard_domains" \
-    "${LARAVEL_DOCKER_HTTPS_PORT:-443}" "${host_ports[@]}" <<'PYTHON'
+collect_listeners() {
+    local -a containers
+    : > "$stage/socket-addresses"
+    if command -v ss >/dev/null && ss -H -ltn > "$stage/ss" 2>/dev/null; then
+        awk '{print $4}' "$stage/ss" > "$stage/socket-addresses"
+    elif command -v lsof >/dev/null; then
+        (lsof -nP -iTCP -sTCP:LISTEN -Fn 2>/dev/null || true) |
+            sed -n 's/^n//p' > "$stage/socket-addresses"
+    fi
+
+    # Docker Desktop can publish on a host that differs from the current shell.
+    docker ps --quiet > "$stage/container-ids"
+    mapfile -t containers < "$stage/container-ids"
+    : > "$stage/docker-bindings"
+    if (("${#containers[@]}")); then
+        docker inspect --format '{{ $project := index .Config.Labels "com.docker.compose.project" }}{{ $service := index .Config.Labels "com.docker.compose.service" }}{{ range $target, $bindings := .NetworkSettings.Ports }}{{ range $bindings }}{{ printf "%s\t%s\t%s\t%s\n" $project $service $target .HostPort }}{{ end }}{{ end }}' \
+            "${containers[@]}" > "$stage/docker-bindings" 2>/dev/null || true
+    fi
+}
+
+render_configuration() {
+    collect_listeners
+    docker run --rm --user "$(id -u):$(id -g)" --mount "$project_mount" \
+        --mount "type=bind,source=$root/$stage,target=/out" -w /project python:3.12-slim \
+        python /out/configure.py "$project" "$node_version" "$mailpit" "$(id -u)" "$(id -g)" \
+        "${LARAVEL_DOCKER_HEALTH_PATH:-}" "$https" "${root##*/}" "$hostname" "$wildcard_domains" \
+        "${port_overrides[@]}"
+}
+
+: > "$stage/rejected-ports"
+cat > "$stage/configure.py" <<'PYTHON'
 import hashlib
 import json
 import re
@@ -145,7 +573,7 @@ import tomllib
 from pathlib import Path
 from urllib.parse import quote, unquote
 
-project, node, mailpit_request, uid, gid, health_override, https, app_dir, domain, wildcard_domains, tls_port, *ports = sys.argv[1:]
+project, node, mailpit_request, uid, gid, health_override, https, app_dir, domain, wildcard_domains, *overrides = sys.argv[1:]
 https = https == "yes"
 out = Path("/out")
 namespace = ".laravel-rust-docker"
@@ -377,15 +805,109 @@ elif "vite-plus" in (package_json.get("dependencies", {}) | package_json.get("de
 else:
     vite_command = [".bin/vite"]
 
-for port in [*ports, tls_port]:
-    if not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535:
-        fail("Port overrides must be numbers between 1 and 65535.")
-app_port, vite_port, reverb_port, mail_port = ports
-used_ports = [tls_port] if https else ports[:2] + ([reverb_port] if reverb else [])
+def read_generated_json(filename):
+    path = Path(namespace) / filename
+    if not path.is_file() or path.is_symlink():
+        return {}
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def port_number(value):
+    if re.fullmatch(r"[1-9][0-9]{0,4}", str(value)) and int(value) <= 65535:
+        return int(value)
+    return None
+
+
+def select_ports(settings, active):
+    sockets = {
+        port for address in (out / "socket-addresses").read_text().splitlines()
+        if (port := port_number(address.rpartition(":")[2])) is not None
+    }
+    owners = {}
+    for line in (out / "docker-bindings").read_text().splitlines():
+        parts = line.split("\t")
+        if len(parts) != 4:
+            continue
+        owner, service, target, port = parts
+        if target.endswith("/tcp") and (port := port_number(port)) is not None:
+            owners.setdefault(port, set()).add((owner, service))
+    rejected = {int(port) for port in (out / "rejected-ports").read_text().split()}
+
+    # Reuse ports from installations that predate the saved port file.
+    previous = read_generated_json("ports.json")
+    legacy = read_generated_json("compose.yaml").get("services", {})
+    for name in settings:
+        bindings = legacy.get(name, {}).get("ports", [])
+        for binding in bindings:
+            if isinstance(binding, str) and binding.startswith("127.0.0.1:"):
+                previous.setdefault(name, binding.split(":")[1])
+                break
+
+    selected = {}
+
+    def available(name, port):
+        if port in rejected or port in selected.values():
+            return False
+        if port in sockets or port in owners:
+            return owners.get(port) == {(project, name)}
+        return True
+
+    # Reserve all requested and remembered ports before choosing new ones.
+    for name, (variable, requested, _, _) in settings.items():
+        if not requested:
+            continue
+        port = port_number(requested)
+        if port is None:
+            fail(f"{variable} must be a port number between 1 and 65535.")
+        if name in active:
+            if not available(name, port):
+                fail(f"{variable} requests port {port}, which is already in use. Choose another port or unset {variable}.")
+            selected[name] = port
+
+    for name in active:
+        port = port_number(previous.get(name))
+        if name not in selected and port is not None and available(name, port):
+            selected[name] = port
+
+    for name in active:
+        if name in selected:
+            continue
+        variable, _, preferred, fallback = settings[name]
+        port = preferred if available(name, preferred) else next(
+            (candidate for candidate in range(fallback, fallback + 1000) if available(name, candidate)),
+            None,
+        )
+        if port is None:
+            fail(f"Could not find an available port for {name}. Set {variable} to a free port.")
+        if port != preferred:
+            note(f"Port {preferred} is in use. Using {port} for {name}.")
+        selected[name] = port
+
+    remembered = {name: previous[name] for name in settings if port_number(previous.get(name)) is not None}
+    remembered.update(selected)
+    (out / "ports.json").write_text(json.dumps(remembered, indent=2) + "\n")
+    (out / "automatic-ports").write_text(
+        "".join(f"{port}\n" for name, port in selected.items() if not settings[name][1])
+    )
+    return [str(selected.get(name, defaults[2])) for name, defaults in settings.items()]
+
+
+app_override, vite_override, reverb_override, mail_override, https_override = overrides
+settings = {
+    "app": ("LARAVEL_DOCKER_APP_PORT", app_override, 8000, 8001),
+    "vite": ("LARAVEL_DOCKER_VITE_PORT", vite_override, 5173, 5174),
+    "reverb": ("LARAVEL_DOCKER_REVERB_PORT", reverb_override, 8080, 8081),
+    "mailpit": ("LARAVEL_DOCKER_MAILPIT_PORT", mail_override, 8025, 8026),
+    "proxy": ("LARAVEL_DOCKER_HTTPS_PORT", https_override, 443, 8443),
+}
+active_ports = ["proxy"] if https else ["app", "vite"] + (["reverb"] if reverb else [])
 if mailpit:
-    used_ports.append(mail_port)
-if len(set(used_ports)) != len(used_ports):
-    fail("Active host ports must be distinct. See --help for port overrides.")
+    active_ports.append("mailpit")
+app_port, vite_port, reverb_port, mail_port, tls_port = select_ports(settings, active_ports)
 
 aliases = []
 wildcard = wildcard_domains == "*"
@@ -615,7 +1137,7 @@ export default async (context) => {
     database, "yes" if not env.get("APP_KEY") else "no", "yes" if reverb else "no",
     "yes" if mailpit else "no", " ".join(worker_services), app_url, vite_url, reverb_url,
     " ".join(domain_names), domain if wildcard else "",
-    " ".join(volume["name"] for volume in volumes.values() if volume.get("external")), *support_services,
+    " ".join(volume["name"] for volume in volumes.values() if volume.get("external")), mail_port, *support_services,
 ]) + "\n")
 PYTHON
 
@@ -803,16 +1325,6 @@ match sys.argv[1]:
         watch(sys.argv[2:])
 DEV
 
-# Detect edits before replacing managed templates; never overwrite a file we don't own.
-checked_files=(.gitignore build/.dockerignore build/Dockerfile compose.yaml dev.sh dev.py
-    frontend.json required-features vite.config.mjs build/toolchain/.keep)
-if [[ -f $stage/Caddyfile ]]; then checked_files+=(Caddyfile); fi
-: > "$stage/build/toolchain/.keep"
-for toolchain in rust-toolchain rust-toolchain.toml; do
-    if [[ -f $stage/build/toolchain/$toolchain ]]; then
-        checked_files+=("build/toolchain/$toolchain")
-    fi
-done
 safe_parent() {
     local current=$1
     while [[ $current != "$managed" ]]; do
@@ -821,84 +1333,105 @@ safe_parent() {
     done
 }
 checksum() { "${sha256[@]}" < "$1" | cut -d ' ' -f 1; }
-index_file=$managed/.installer-checksums
-[[ ! -L $index_file ]] || fail "$index_file is a symlink."
-declare -A known=() pending=()
-if [[ -f $index_file ]]; then
-    while read -r digest name next; do
-        [[ -n $name ]] || fail "$index_file contains an invalid record."
-        known["$name"]=$digest
-        pending["$name"]=$next
-    done < "$index_file"
-fi
-for file in "${checked_files[@]}" "${!known[@]}"; do
-    [[ $file =~ ^([a-zA-Z0-9_.-]+/)*[a-zA-Z0-9_.-]+$ && /$file/ != *'/../'* && /$file/ != *'/./'* ]] ||
-        fail "$index_file has an invalid path."
-    destination=$managed/$file
-    safe_parent "$destination"
-    if [[ -e $destination ]]; then
-        [[ -f $destination ]] || fail "$destination must be a regular file."
-        digest=$(checksum "$destination")
-        [[ $digest == "${known[$file]:-}" || $digest == "${pending[$file]:-}" ]] ||
-            fail "$destination has local changes or was created outside the installer. Move it to keep it."
+apply_configuration() {
+    render_configuration
+    # Detect edits before replacing managed templates; never overwrite a file we don't own.
+    local -a checked_files=(.gitignore build/.dockerignore build/Dockerfile compose.yaml dev.sh dev.py
+        frontend.json ports.json required-features vite.config.mjs build/toolchain/.keep)
+    local toolchain
+    if [[ -f $stage/Caddyfile ]]; then checked_files+=(Caddyfile); fi
+    : > "$stage/build/toolchain/.keep"
+    for toolchain in rust-toolchain rust-toolchain.toml; do
+        if [[ -f $stage/build/toolchain/$toolchain ]]; then
+            checked_files+=("build/toolchain/$toolchain")
+        fi
+    done
+    local index_file=$managed/.installer-checksums file destination digest name next previous
+    [[ ! -L $index_file ]] || fail "$index_file is a symlink."
+    local -A known=() pending=()
+    if [[ -f $index_file ]]; then
+        while read -r digest name next; do
+            [[ -n $name ]] || fail "$index_file contains an invalid record."
+            known["$name"]=$digest
+            pending["$name"]=$next
+        done < "$index_file"
     fi
-done
+    for file in "${checked_files[@]}" "${!known[@]}"; do
+        [[ $file =~ ^([a-zA-Z0-9_.-]+/)*[a-zA-Z0-9_.-]+$ && /$file/ != *'/../'* && /$file/ != *'/./'* ]] ||
+            fail "$index_file has an invalid path."
+        destination=$managed/$file
+        safe_parent "$destination"
+        if [[ -e $destination ]]; then
+            [[ -f $destination ]] || fail "$destination must be a regular file."
+            digest=$(checksum "$destination")
+            [[ $digest == "${known[$file]:-}" || $digest == "${pending[$file]:-}" ]] ||
+                fail "$destination has local changes or was created outside the installer. Move it to keep it."
+        fi
+    done
 
-: > "$stage/checksums"
-: > "$stage/pending"
-for file in "${checked_files[@]}"; do
-    previous=-
-    if [[ -f $managed/$file ]]; then previous=$(checksum "$managed/$file"); fi
-    digest=$(checksum "$stage/$file")
-    printf '%s %s\n' "$digest" "$file" >> "$stage/checksums"
-    printf '%s %s %s\n' "$previous" "$file" "$digest" >> "$stage/pending"
-done
-obsolete=()
-for file in "${!known[@]}"; do
-    if [[ -f $managed/$file && ! -f $stage/$file ]]; then
-        obsolete+=("$file")
-        printf '%s %s -\n' "$(checksum "$managed/$file")" "$file" >> "$stage/pending"
+    : > "$stage/checksums"
+    : > "$stage/pending"
+    for file in "${checked_files[@]}"; do
+        previous=-
+        if [[ -f $managed/$file ]]; then previous=$(checksum "$managed/$file"); fi
+        digest=$(checksum "$stage/$file")
+        printf '%s %s\n' "$digest" "$file" >> "$stage/checksums"
+        printf '%s %s %s\n' "$previous" "$file" "$digest" >> "$stage/pending"
+    done
+    local -a obsolete=()
+    for file in "${!known[@]}"; do
+        if [[ -f $managed/$file && ! -f $stage/$file ]]; then
+            obsolete+=("$file")
+            printf '%s %s -\n' "$(checksum "$managed/$file")" "$file" >> "$stage/pending"
+        fi
+    done
+    # Record both versions before replacing files so a retry can resume an interrupted write.
+    mv -f -- "$stage/pending" "$index_file"
+    for file in "${checked_files[@]}"; do
+        mkdir -p -- "$(dirname -- "$managed/$file")"
+        cp -p -- "$stage/$file" "$stage/replace"
+        mv -f -- "$stage/replace" "$managed/$file"
+    done
+    for file in "${obsolete[@]}"; do rm -f -- "$managed/$file"; done
+    mv -f -- "$stage/checksums" "$index_file"
+
+    local -a plan
+    mapfile -t plan < "$stage/plan"
+    database=${plan[0]}
+    needs_key=${plan[1]}
+    reverb=${plan[2]}
+    mailpit=${plan[3]}
+    read -r -a workers <<< "${plan[4]}"
+    app_url=${plan[5]}
+    vite_url=${plan[6]}
+    reverb_url=${plan[7]}
+    domain_names=${plan[8]}
+    wildcard_domain=${plan[9]}
+    read -r -a data_volumes <<< "${plan[10]}"
+    mail_port=${plan[11]}
+    services=("${plan[@]:12}" app vite "${workers[@]}")
+    [[ $reverb != yes ]] || services+=(reverb)
+    [[ $https != yes ]] || services+=(proxy)
+    if [[ ! -e .env && ! -L .env ]]; then
+        (umask 077; set -o noclobber; cat .env.example > .env)
     fi
-done
-# Record both versions before replacing files so a retry can resume an interrupted write.
-mv -f -- "$stage/pending" "$index_file"
-for file in "${checked_files[@]}"; do
-    mkdir -p -- "$(dirname -- "$managed/$file")"
-    mv -f -- "$stage/$file" "$managed/$file"
-done
-for file in "${obsolete[@]}"; do rm -f -- "$managed/$file"; done
-mv -f -- "$stage/checksums" "$index_file"
+    if [[ $needs_key == yes ]]; then
+        [[ ! -L $key_file ]] || fail "$key_file is a symlink."
+        if [[ ! -e $key_file ]]; then
+            (umask 077; set -o noclobber; : > "$key_file")
+        fi
+        [[ -f $key_file ]] || fail "$key_file must be a regular file."
+    fi
+    "${compose[@]}" config --quiet
+    for volume in "${data_volumes[@]}"; do
+        docker volume create "$volume" >/dev/null
+    done
+}
 
-if [[ ! -e .env && ! -L .env ]]; then
-    (umask 077; set -o noclobber; cat .env.example > .env)
-fi
-mapfile -t plan < "$stage/plan"
-database=${plan[0]}
-needs_key=${plan[1]}
-reverb=${plan[2]}
-mailpit=${plan[3]}
-read -r -a workers <<< "${plan[4]}"
-app_url=${plan[5]}
-vite_url=${plan[6]}
-reverb_url=${plan[7]}
-domain_names=${plan[8]}
-wildcard_domain=${plan[9]}
-read -r -a data_volumes <<< "${plan[10]}"
-services=("${plan[@]:11}")
 key_file=$managed/app-key.env
-if [[ $needs_key == yes ]]; then
-    [[ ! -L $key_file ]] || fail "$key_file is a symlink."
-    if [[ ! -e $key_file ]]; then
-        (umask 077; set -o noclobber; : > "$key_file")
-    fi
-    [[ -f $key_file ]] || fail "$key_file must be a regular file."
-fi
-
 compose=(docker compose --env-file /dev/null -p "$project" -f "$managed/compose.yaml")
-"${compose[@]}" config --quiet
-for volume in "${data_volumes[@]}"; do
-    docker volume create "$volume" >/dev/null
-done
+apply_configuration
+
 printf 'Building the development image and preparing %s…\n' "$database"
 "${compose[@]}" build app </dev/null
 "${compose[@]}" run --rm --no-deps -T init prepare </dev/null
@@ -910,19 +1443,30 @@ if [[ $needs_key == yes && ! -s $key_file ]]; then
     mv -f -- "$stage/app-key.env" "$key_file"
     unset key
 fi
-if (("${#services[@]}")); then
-    "${compose[@]}" up -d --wait --wait-timeout "$timeout" "${services[@]}" </dev/null
-fi
-services+=(app vite "${workers[@]}")
-[[ $reverb != yes ]] || services+=(reverb)
-[[ $https != yes ]] || services+=(proxy)
-if ! "${compose[@]}" up -d --wait --wait-timeout "$timeout" --remove-orphans "${services[@]}" </dev/null; then
-    "${compose[@]}" ps
-    printf 'Inspect logs with:'
-    printf ' %q' "${compose[@]}" logs --tail=100
-    printf '\n'
-    exit 1
-fi
+for attempt in 1 2 3 4 5; do
+    if "${compose[@]}" up -d --wait --wait-timeout "$timeout" --remove-orphans "${services[@]}" \
+        </dev/null 2>&1 | tee "$stage/start.log"; then
+        break
+    fi
+    conflict=$(sed -nE '/address already in use|port is already allocated/{
+        s/.*127[.]0[.]0[.]1:([0-9]+).*/\1/
+        t found
+        b
+        :found
+        p
+        q
+    }' "$stage/start.log")
+    if [[ $attempt == 5 || -z $conflict ]] || ! grep -Fxq -- "$conflict" "$stage/automatic-ports"; then
+        "${compose[@]}" ps
+        printf 'Inspect logs with:'
+        printf ' %q' "${compose[@]}" logs --tail=100
+        printf '\n'
+        exit 1
+    fi
+    printf '%s\n' "$conflict" >> "$stage/rejected-ports"
+    printf 'Port %s became unavailable. Selecting another port…\n' "$conflict"
+    apply_configuration
+done
 printf '\nApp      %s\nVite     %s\n' "$app_url" "$vite_url"
 if [[ $reverb == yes ]]; then printf 'Reverb   %s\n' "$reverb_url"; fi
 if [[ $https == yes ]]; then
@@ -941,7 +1485,7 @@ if [[ $https == yes ]]; then
     fi
     printf 'Import this local root certificate into that machine’s trust store\n%s/%s\n' "$root" "$ca_file"
 fi
-if [[ $mailpit == yes ]]; then printf 'Mailpit  http://localhost:%s\n' "${host_ports[3]}"; fi
+if [[ $mailpit == yes ]]; then printf 'Mailpit  http://localhost:%s\n' "$mail_port"; fi
 printf 'Follow logs with:'
 printf ' %q' "${compose[@]}" logs -f
 printf '\n'
