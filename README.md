@@ -5,11 +5,7 @@
 Run this once from any directory in Bash. It uses `sudo` to install a launcher at `/usr/local/bin/laracker` for every user. The launcher stays installed after logout and reboot and runs the current installer from GitHub each time you call it.
 
 ```bash
-(
-    set -o pipefail
-    curl -fsSL https://raw.githubusercontent.com/zpm-packages/laravel-docker-installer/main/laravel-docker-installer.sh |
-        bash -s -- --install
-)
+(set -o pipefail; curl -fsSL https://raw.githubusercontent.com/zpm-packages/laravel-docker-installer/main/laravel-docker-installer.sh | bash -s -- --install)
 ```
 
 If you previously loaded the Bash function with `--shell`, remove its setup line or function from your startup file and open a new terminal to pick up the installed launcher.
